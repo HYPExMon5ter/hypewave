@@ -94,6 +94,12 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 [profile.dev]
 debug = 0
 
+# This client clears a 1 MB buffer on every socket read. Unoptimized, that can
+# take longer than an audio period, so it never sends the commands that close
+# a stream and the caller waits forever.
+[profile.dev.package.pulseaudio]
+opt-level = 3
+
 [profile.release]
 strip = true
 codegen-units = 8
