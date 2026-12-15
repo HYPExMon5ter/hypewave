@@ -1,0 +1,16 @@
+node_modules/
+dist/
+target/
+src-tauri/gen/
+artifacts/
+analytics/wrangler.json
+analytics/.wrangler/
+test-results/
+.playwright/
+*.log
+*.hypewave
+src-tauri/icons/android/
+src-tauri/icons/ios/
+src-tauri/icons/Square*Logo.png
+src-tauri/icons/StoreLogo.png
+.DS_Store

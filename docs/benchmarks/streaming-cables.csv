@@ -1,0 +1,12 @@
+backend,extra_input_buffer_ms,run,left_tone_frames,excluded_signal_frames,receiver1_drops,receiver1_underruns,receiver2_drops,receiver2_underruns,mixer_drops,mixer_underruns,pad1_first,pad1_second,pad2_first,pad2_second,pad3_first,pad3_second
+PulseAudio,0,1,102181,0,0,0,0,0,0,0,0,15085,24364,24406,20005,0
+PulseAudio,0,2,100840,0,0,3,0,4,0,0,0,14884,24360,24419,19674,0
+PulseAudio,0,3,101092,0,0,2,0,1,0,0,0,15104,24325,24399,20002,0
+PulseAudio,5,1,100877,0,0,0,0,0,0,0,0,15114,24371,24405,20023,0
+PulseAudio,5,2,102112,0,0,0,0,0,0,0,0,15102,24367,24408,20018,0
+PulseAudio,5,3,102100,0,0,0,0,0,0,0,0,15101,24371,24422,20015,0
+PulseAudio,5,4,102113,0,0,0,0,0,0,0,0,15101,24305,24408,19963,0
+PulseAudio,5,5,102093,0,0,0,0,0,0,0,0,15102,24318,24421,19959,0
+PulseAudio,5,6,101245,0,0,0,0,0,0,0,0,15111,24367,24419,20013,0
+PulseAudio,5,7,101097,0,0,0,0,0,0,0,0,15096,24361,24431,20022,0
+PulseAudio,5,8,101097,0,0,0,0,0,0,0,0,15098,24381,24418,20016,0

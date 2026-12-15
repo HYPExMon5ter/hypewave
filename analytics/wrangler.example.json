@@ -1,0 +1,16 @@
+{
+  "name": "hypewave-usage",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-01-15",
+  "workers_dev": true,
+  "observability": { "enabled": false },
+  "triggers": { "crons": ["23 3 * * *"] },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "hypewave-usage",
+      "database_id": "REPLACE_WITH_YOUR_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

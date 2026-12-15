@@ -1,0 +1,17 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "HYPEWave",
+        "width": 1320,
+        "height": 808,
+        "minWidth": 830,
+        "minHeight": 545,
+        "backgroundColor": "#181621",
+        "decorations": false,
+        "shadow": true
+      }
+    ]
+  }
+}

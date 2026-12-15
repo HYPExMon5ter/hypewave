@@ -1,0 +1,135 @@
+name: Desktop checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install the project's Rust toolchain
+        run: rustup toolchain install
+      - name: Check release settings
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          USB_PID: ${{ vars.HYPEWAVE_USB_PID }}
+        run: |
+          node scripts/prepare-release.mjs --check
+          if [[ "$RUNNER_OS" == Windows && -z "$USB_PID" ]]; then
+            echo "::error::Set the HYPEWAVE_USB_PID repository variable to an assigned pid.codes product ID. The default ID is for private tests only."
+            exit 1
+          fi
+      - name: Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libpipewire-0.3-dev libpulse-dev pulseaudio pulseaudio-utils libclang-dev libssl-dev libvulkan-dev libfontconfig1-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev libxcb-randr0-dev libxcb-xinput-dev
+      - run: npm ci
+      - run: npm run build:web
+      - run: npm run test:usage
+      - run: node --test tests/release.test.mjs
+      - name: Test the Stream Deck plugin and its packed installer
+        if: runner.os == 'Linux'
+        working-directory: stream-deck
+        run: |
+          npm ci
+          npm test
+          unzip -q HYPEWave.streamDeckPlugin -d "$RUNNER_TEMP/packed"
+          diff -r --strip-trailing-cr "$RUNNER_TEMP/packed/app.hypewave.mixer.sdPlugin" app.hypewave.mixer.sdPlugin
+      - name: Legacy WebView compatibility tests
+        if: runner.os == 'Linux'
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:web
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+      - name: Lint the desktop and engine
+        if: runner.os != 'macOS'
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Compile the optional WebView client
+        if: runner.os == 'Windows'
+        run: cargo check --manifest-path src-tauri/Cargo.toml --locked --no-default-features --features custom-protocol --bin hypewave-web
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --all-targets --locked
+      - name: Simulate clock drift and callback jitter
+        if: runner.os == 'Windows'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release --no-default-features --lib jittered_device_soak -- --ignored --nocapture
+      - name: Verify a self-contained soundboard
+        run: cargo run --manifest-path src-tauri/Cargo.toml --locked --no-default-features --example soundboard -- Chimes.hypewave
+      - name: Verify Linux cable separation and cross-mix soundboard playback
+        if: runner.os == 'Linux'
+        run: timeout 180s bash scripts/test-linux-audio.sh Chimes.hypewave
+      - name: Verify VST3 state and crash isolation
+        if: runner.os == 'Windows'
+        run: pwsh -NoProfile -File ./tests/fixtures/check-vst3.ps1
+      - name: Build the release executable
+        if: runner.os != 'macOS'
+        env:
+          HYPEWAVE_USB_PID: ${{ vars.HYPEWAVE_USB_PID }}
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml --bin hypewave --locked
+      - name: Build the macOS application
+        if: runner.os == 'macOS'
+        run: bash scripts/build-macos.sh
+      - name: Check control protocol with access off (Windows)
+        if: runner.os == 'Windows'
+        run: node tests/fixtures/check-control.mjs src-tauri/target/release/hypewave.exe
+      - name: Check control protocol with access off (Unix)
+        if: runner.os != 'Windows'
+        run: node tests/fixtures/check-control.mjs src-tauri/target/release/hypewave
+      - name: Prepare the matching desktop update
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: node scripts/prepare-release.mjs
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: release-${{ matrix.os }}
+          path: artifacts/release/${{ github.ref_name }}/*
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    needs: desktop
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'HYPExMon5ter/hypewave'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: desktop-publish
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release
+      - name: Publish the tested binaries as a stable GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(release/HYPEWave-windows-x86_64.exe release/HYPEWave-linux-x86_64
+                 release/HYPEWave-macos-aarch64.zip release/HYPEWave-macos-x86_64.zip)
+          for file in "${files[@]}"; do test -s "$file"; done
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')
+          newest=$(printf '%s\n' "$tags" "$GITHUB_REF_NAME" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          if [[ "$newest" != "$GITHUB_REF_NAME" ]]; then
+            echo "A newer stable release already exists ($newest)." >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "HYPEWave $GITHUB_REF_NAME" --latest

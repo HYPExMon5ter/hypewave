@@ -1,0 +1,11 @@
+server,build,playback_request_ms,run,left_tone_frames,excluded_signal_frames,receiver1_drops,receiver1_underruns,receiver2_drops,receiver2_underruns,mixer_drops,mixer_underruns,pad1_first,pad1_second,pad2_first,pad2_second,pad3_first,pad3_second
+PulseAudio,debug,10,1,103259,0,0,0,0,0,20933,0,0,15093,24339,22653,18276,0
+PulseAudio,debug,10,2,99792,0,0,2,0,2,21129,0,0,15072,24315,22750,18209,0
+PulseAudio,debug,10,3,99830,0,0,0,0,0,17447,0,0,13791,24316,22463,19930,0
+PulseAudio,debug,20,1,102407,0,0,0,0,0,0,0,0,15091,24357,24415,20020,0
+PulseAudio,debug,20,2,102328,0,0,0,0,0,0,0,0,15097,24371,24408,20016,0
+PulseAudio,debug,20,3,102340,0,0,2,0,2,0,0,0,15033,24263,24405,19943,0
+PipeWire,debug,default,1,101335,0,0,0,0,0,0,0,0,15100,24354,24421,20009,0
+PipeWire,debug,default,2,101329,0,0,0,0,0,0,0,0,15119,24379,24416,20029,0
+PipeWire,debug,default,3,101535,0,0,0,0,0,0,0,0,15102,24383,24429,20021,0
+PipeWire,release,default,1,101348,0,0,0,0,0,0,0,0,15116,24374,24426,20037,0

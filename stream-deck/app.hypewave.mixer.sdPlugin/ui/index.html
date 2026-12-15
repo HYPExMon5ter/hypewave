@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HYPEWave</title>
+  <style>
+    :root { color-scheme: dark; font: 13px/1.4 system-ui, sans-serif; color: #ddd7ea }
+    body { margin: 8px 12px }
+    form { display: grid; gap: 8px }
+    label { display: grid; align-items: center; gap: 10px; grid-template-columns: 82px 1fr; text-align: right }
+    input, select, button { font: inherit; box-sizing: border-box; border: 1px solid #51485e; border-radius: 6px; color: #fff; background: #342f41; padding: 5px 8px; width: 100%; min-width: 0 }
+    :focus-visible { outline: 2px solid #c8abff }
+    button { cursor: pointer; color: #211b2c; font-weight: 600; background: #bc97ff; border: none }
+    button:disabled { opacity: .6 }
+    #status { color: #c4bed3; margin: 8px 0 }
+  </style>
+  <script defer src="settings.js"></script>
+</head>
+<body>
+  <form id="controls"></form>
+  <p role="status" id="status">Looking for HYPEWave…</p>
+  <button id="refresh" disabled>Refresh choices</button>
+</body>
+</html>

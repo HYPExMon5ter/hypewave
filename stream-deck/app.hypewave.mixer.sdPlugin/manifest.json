@@ -1,0 +1,140 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "Name": "HYPEWave",
+  "Version": "0.1.0.0",
+  "UUID": "app.hypewave.mixer",
+  "Author": "HYPEWave",
+  "Description": "Control your HYPEWave mixer and soundboard on this computer.",
+  "Icon": "imgs/plugin",
+  "Category": "HYPEWave",
+  "CategoryIcon": "imgs/category",
+  "CodePath": "bin/plugin.js",
+  "SDKVersion": 2,
+  "Nodejs": {
+    "Version": "24"
+  },
+  "Software": {
+    "MinimumVersion": "7.1"
+  },
+  "OS": [
+    {
+      "Platform": "mac",
+      "MinimumVersion": "13"
+    },
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    }
+  ],
+  "Actions": [
+    {
+      "Name": "Mute & Volume",
+      "UUID": "app.hypewave.mixer.level",
+      "Tooltip": "Adjust a channel, mix, or individual send. Turn a dial for volume and press to mute.",
+      "Controllers": [
+        "Keypad",
+        "Encoder"
+      ],
+      "Icon": "imgs/level",
+      "States": [
+        {
+          "Image": "imgs/level-key",
+          "FontSize": 11,
+          "FontStyle": "Bold",
+          "TitleAlignment": "bottom"
+        }
+      ],
+      "Encoder": {
+        "layout": "$B1",
+        "Icon": "imgs/level",
+        "TriggerDescription": {
+          "Rotate": "Volume",
+          "Push": "Toggle mute",
+          "Touch": "Toggle mute"
+        }
+      },
+      "PropertyInspectorPath": "ui/index.html",
+      "UserTitleEnabled": false,
+      "SupportedInMultiActions": false
+    },
+    {
+      "Name": "Connect Send",
+      "UUID": "app.hypewave.mixer.route",
+      "Tooltip": "Connect or disconnect one channel from one mix.",
+      "Controllers": [
+        "Keypad"
+      ],
+      "Icon": "imgs/route",
+      "States": [
+        {
+          "Image": "imgs/route-key",
+          "FontSize": 11,
+          "FontStyle": "Bold",
+          "TitleAlignment": "bottom"
+        }
+      ],
+      "PropertyInspectorPath": "ui/index.html",
+      "UserTitleEnabled": false,
+      "SupportedInMultiActions": false
+    },
+    {
+      "Name": "Toggle Effect",
+      "UUID": "app.hypewave.mixer.effect",
+      "Tooltip": "Toggle a channel’s built-in compressor or high-pass filter.",
+      "Controllers": [
+        "Keypad"
+      ],
+      "Icon": "imgs/effect",
+      "States": [
+        {
+          "Image": "imgs/effect-key",
+          "FontSize": 11,
+          "FontStyle": "Bold",
+          "TitleAlignment": "bottom"
+        }
+      ],
+      "PropertyInspectorPath": "ui/index.html",
+      "UserTitleEnabled": false,
+      "SupportedInMultiActions": false
+    },
+    {
+      "Name": "Play Sound",
+      "UUID": "app.hypewave.mixer.pad",
+      "Tooltip": "Trigger a HYPEWave soundboard pad.",
+      "Controllers": [
+        "Keypad"
+      ],
+      "Icon": "imgs/pad",
+      "States": [
+        {
+          "Image": "imgs/pad-key",
+          "FontSize": 11,
+          "FontStyle": "Bold",
+          "TitleAlignment": "bottom"
+        }
+      ],
+      "PropertyInspectorPath": "ui/index.html",
+      "UserTitleEnabled": false,
+      "SupportedInMultiActions": false
+    },
+    {
+      "Name": "Stop All Sounds",
+      "UUID": "app.hypewave.mixer.stop",
+      "Tooltip": "Stop every playing HYPEWave sound pad.",
+      "Controllers": [
+        "Keypad"
+      ],
+      "Icon": "imgs/stop",
+      "States": [
+        {
+          "Image": "imgs/stop-key",
+          "FontSize": 11,
+          "FontStyle": "Bold",
+          "TitleAlignment": "bottom"
+        }
+      ],
+      "UserTitleEnabled": false,
+      "SupportedInMultiActions": false
+    }
+  ]
+}
