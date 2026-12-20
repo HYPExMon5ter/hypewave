@@ -190,6 +190,7 @@ pub fn decode(path: &Path, id: u32) -> Result<Clip, String> {
         frames.reserve(estimate.min(RATE as usize * 60) + 1);
     }
     let mut pos = 0f64;
+    let mut step = 1f64;
     let mut previous = None;
     // One interleaving buffer for the whole file, grown only for a larger packet.
     let mut samples: Option<SampleBuffer<f32>> = None;
@@ -212,16 +213,20 @@ pub fn decode(path: &Path, id: u32) -> Result<Clip, String> {
         if spec.rate == 0 || spec.channels.count() == 0 {
             return Err("Invalid sound format.".into());
         }
-        let step = spec.rate as f64 / RATE as f64;
+        step = spec.rate as f64 / RATE as f64;
         let needed = decoded.capacity() * spec.channels.count();
         let samples = match &mut samples {
             Some(buffer) if buffer.capacity() >= needed => buffer,
             slot => slot.insert(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)),
         };
         samples.copy_interleaved_ref(decoded);
+        // `pos` is the next output time, measured from the previous input
+        // frame. Each input frame closes the interval that starts there.
         for s in samples.samples().chunks_exact(spec.channels.count()) {
             let frame = [s[0], s.get(1).copied().unwrap_or(s[0])];
-            let last = previous.replace(frame).unwrap_or(frame);
+            let Some(last) = previous.replace(frame) else {
+                continue;
+            };
             while pos < 1. {
                 frames.push([
                     last[0] + (frame[0] - last[0]) * pos as f32,
@@ -233,6 +238,14 @@ pub fn decode(path: &Path, id: u32) -> Result<Clip, String> {
                 }
             }
             pos -= 1.;
+        }
+    }
+    // The final frame lasts one input period. Hold it for the output times
+    // that fall inside that period, so the sound keeps its full length.
+    if let Some(last) = previous {
+        while pos < 1. {
+            frames.push(last);
+            pos += step;
         }
     }
     if frames.is_empty() {
@@ -486,6 +499,29 @@ pub(crate) mod tests {
         assert_eq!(clip.audio[32], [0.25; 2]);
         b.remove(clip.id);
         assert!(b.get(clip.id).is_err());
+    }
+    #[test]
+    fn native_rate_sounds_decode_sample_for_sample() {
+        let samples = [4096i16, 8192, 16384, -16384];
+        let mut data = b"RIFF".to_vec();
+        data.extend((36 + 2 * samples.len() as u32).to_le_bytes());
+        data.extend(b"WAVEfmt ");
+        data.extend(16u32.to_le_bytes());
+        data.extend([1, 0, 1, 0]);
+        data.extend(48000u32.to_le_bytes());
+        data.extend(96000u32.to_le_bytes());
+        data.extend([2, 0, 16, 0]);
+        data.extend(b"data");
+        data.extend((2 * samples.len() as u32).to_le_bytes());
+        for s in samples {
+            data.extend(s.to_le_bytes());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exact.wav");
+        std::fs::write(&path, data).unwrap();
+        let clip = decode(&path, 1).unwrap();
+        let left: Vec<f32> = clip.audio.iter().map(|f| f[0]).collect();
+        assert_eq!(left, [0.125, 0.25, 0.5, -0.5]);
     }
     #[test]
     fn board_move_rename_and_remove_do_not_modify_shared_samples() {
