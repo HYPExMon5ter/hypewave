@@ -60,17 +60,32 @@ impl Retries {
     }
 }
 
+/// Pseudo-ID for retrying devices that are listed but failed.
+const FAILED_DEVICES: &str = "\0failed devices";
+
 impl Mixer {
-    /// Follow the output priorities as devices come and go.
-    pub fn smart_switch_tick(&mut self, cx: &mut Cx) {
-        let active = |v: &Self| {
-            v.s.p().smart_switch_enabled
-                && !v.s.p().smart_switch.is_empty()
-                && v.busy.is_empty()
-                && v.editing.is_none()
-                && !v.check.recording()
+    /// Watch the device list while Smart Switch is on, or while a device the
+    /// mixer uses is missing or failed. Reopen audio when such a device comes
+    /// back, and follow the output priorities.
+    pub fn devices_tick(&mut self, cx: &mut Cx) {
+        let idle = |v: &Self| v.busy.is_empty() && v.editing.is_none() && !v.check.recording();
+        let switching = |v: &Self| v.s.p().smart_switch_enabled && !v.s.p().smart_switch.is_empty();
+        // Forget earlier failures only once audio has stayed healthy past the
+        // current pause. A device that fails again soon after reopening keeps
+        // its growing pause instead of being retried every scan.
+        if self.s.status.device_faults.is_empty()
+            && self.output_retries.ready(FAILED_DEVICES, Instant::now())
+        {
+            self.output_retries.opened(FAILED_DEVICES);
+        }
+        let recovering = |v: &Self| {
+            !v.s.simulated && (!v.s.status.device_faults.is_empty() || !v.s.unopened.is_empty())
         };
-        if !active(self) || self.output_scan || Instant::now() < self.outputs_due {
+        if !idle(self)
+            || !(switching(self) || recovering(self))
+            || self.output_scan
+            || Instant::now() < self.outputs_due
+        {
             return;
         }
         self.output_scan = true;
@@ -80,7 +95,26 @@ impl Mixer {
             let _ = this.update(cx, |v, cx| {
                 v.output_scan = false;
                 v.outputs_due = Instant::now() + Duration::from_secs(3);
-                if !result.warnings.is_empty() || !active(v) || v.drag.is_some() {
+                if !result.warnings.is_empty() || !idle(v) || v.drag.is_some() {
+                    return;
+                }
+                if recovering(v) {
+                    let returned = v.s.returned(&result);
+                    // A device can also fail and return between two scans.
+                    // Reopening cannot help one that another app holds, so
+                    // retry those with a growing pause.
+                    let now = Instant::now();
+                    let retry = !v.s.status.device_faults.is_empty()
+                        && v.output_retries.ready(FAILED_DEVICES, now);
+                    if returned || retry {
+                        if !returned {
+                            v.output_retries.started(FAILED_DEVICES, now);
+                        }
+                        v.refresh(cx);
+                        return;
+                    }
+                }
+                if !switching(v) {
                     return;
                 }
                 if v.s.inventory.outputs != result.outputs {

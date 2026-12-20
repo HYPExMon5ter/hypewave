@@ -447,6 +447,16 @@ impl Mixer {
             self.agent.reply(id, Ok(self.s.snapshot(&self.busy)));
             return;
         }
+        // Playing a pad only queues it on the running mixer. It changes no
+        // settings, so it needs no copy of the mixer state and no save, and an
+        // open dialog need not block a Stream Deck key.
+        if msg["order"]["action"] == "pad" {
+            let result = serde_json::from_value(msg["order"].clone())
+                .map_err(storage::error)
+                .and_then(|order| self.s.order(order, expires));
+            self.agent.reply(id, result);
+            return;
+        }
         if !self.busy.is_empty()
             || self.editing.is_some()
             || self.panel.is_some()
@@ -466,12 +476,14 @@ impl Mixer {
                 return;
             }
         };
+        let reads_only = matches!(order, control::Order::PluginParameters { .. });
         self.work(
             "Applying changes…",
             cx,
             move |s| Ok(s.order(order, expires)),
             move |v, result, _| {
-                if result.is_ok() {
+                // Reading a plugin's parameters changes nothing to save.
+                if result.is_ok() && !reads_only {
                     v.changed()
                 }
                 v.agent.reply(id, result)
@@ -518,7 +530,7 @@ impl Mixer {
             }
         }
         self.cables_tick(cx);
-        self.smart_switch_tick(cx);
+        self.devices_tick(cx);
         if self.s.p().auto.enabled
             && self.busy.is_empty()
             && !self.auto_scan

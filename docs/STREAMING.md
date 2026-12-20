@@ -133,6 +133,6 @@ Check linked tracks and scene changes. See [Meld audio controls](https://meldstu
 | The meter is quiet. | Start playback, unmute the channel and mix, check the source, then check the cable volume. In OBS, turn off Monitor Only for any input the audience needs. |
 | I hear an echo. | Look for the same mic, game or desktop captured twice. Turn off duplicate monitoring. |
 | Both tracks sound identical. | Check whether you're switching tracks in your player. Make sure desktop audio or another copy of the music isn't sent to the replay. |
-| The device disappeared. | Keep HYPEWave open. Recreate temporary cables in **Virtual devices** after a restart. Choose **Continue setup** in **Stream & record**, refresh, and confirm the devices in both apps. |
+| The device disappeared. | Keep HYPEWave open. It connects your cables when it opens. If they're missing, check **Virtual devices**. Choose **Continue setup** in **Stream & record**, refresh, and confirm the devices in both apps. |
 
 HYPEWave remembers the last confirmed setup on this computer. Checkmarks are for the current walkthrough. **Settings → General → Restore previous mixer** can undo the last HYPEWave mixer change during this session. In OBS remove new scene inputs to undo their creation. To undo track changes to existing inputs, review **Before stream setup** under **Settings → OBS Studio** and restore only the fields you need.

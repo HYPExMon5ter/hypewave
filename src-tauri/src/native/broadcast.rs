@@ -9,8 +9,8 @@ mod routing;
 mod tests;
 mod view;
 use catalog::{Goal, Host, Method, Role};
-pub(crate) use devices::known_input;
 use devices::Pair;
+pub(crate) use devices::{known_input, native_cable};
 pub use routing::Saved;
 use routing::{Plan, Proposal};
 #[cfg(all(test, target_os = "linux"))]

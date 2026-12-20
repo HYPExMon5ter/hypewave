@@ -490,7 +490,7 @@ impl Mixer {
                             })),
                     )
                     .child(note(format!(
-                        "{} requested this session. Applying changes briefly reconnects audio. Select zero to release cables. HYPEWave also releases them at exit.",
+                        "{} connected. HYPEWave reconnects the same number when it opens and releases them when it quits. Applying changes briefly reconnects audio. Select zero to stop using cables.",
                         c.count
                     )));
             }

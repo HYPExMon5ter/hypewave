@@ -59,6 +59,20 @@ fn same_details(a: &Status, b: &Status) -> bool {
         && *device_faults == b.device_faults
 }
 
+/// Whether the system lists both ends of cables 1 to `attached` and no longer
+/// lists the ones just released, up to `before`.
+fn cables_listed(inv: &Inventory, attached: usize, before: usize) -> bool {
+    use super::broadcast::native_cable;
+    (1..=attached.max(before)).all(|n| {
+        let listed = |list: &[Device]| {
+            list.iter()
+                .any(|d| native_cable(&d.name) == u8::try_from(n).ok())
+        };
+        let want = n <= attached;
+        listed(&inv.outputs) == want && listed(&inv.inputs) == want
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Edit {
     Layout,
@@ -91,6 +105,9 @@ pub struct Studio {
     pub dir: Option<PathBuf>,
     pub simulated: bool,
     pub warning: String,
+    /// IDs of devices in use that the device list lacked when audio last
+    /// opened, so the mixer is not playing to or reading from them.
+    pub unopened: Vec<String>,
     /// Meter levels at display resolution, as of the last reported change.
     meters: Vec<u8>,
     audio: Arc<Audio>,
@@ -147,9 +164,11 @@ impl Studio {
                 s.warning.push_str(&message);
             }
         }
-        s.inventory = audio::inventory();
-        s.w.profile.select_smart_output(&s.inventory);
         s.check_cables();
+        s.restore_cables();
+        s.inventory = audio::inventory();
+        s.w.profile.rebind_cables(&s.inventory);
+        s.w.profile.select_smart_output(&s.inventory);
         s.reconnect();
         if s.w.known_plugins.is_some() {
             s.discover();
@@ -227,21 +246,37 @@ impl Studio {
         if let Err(e) = self.start(self.p()) {
             self.warning = format!("Audio unavailable. {e}")
         }
+        self.note_unopened();
         self.poll();
         self.sync();
+    }
+    fn note_unopened(&mut self) {
+        self.unopened = self
+            .p()
+            .missing(&self.inventory)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+    }
+    /// Whether a device the mixer could not open is now listed.
+    pub fn returned(&self, listed: &Inventory) -> bool {
+        self.unopened.iter().any(|id| {
+            listed
+                .inputs
+                .iter()
+                .chain(&listed.outputs)
+                .any(|d| &d.id == id)
+        })
     }
     pub fn refresh(&mut self) {
         if self.simulated {
             return;
         }
-        let before = self.p().offline(&self.inventory);
         self.inventory = audio::inventory();
         if self.w.profile.select_smart_output(&self.inventory)
             || !self.status.running
             || !self.status.device_faults.is_empty()
-            || before
-                .iter()
-                .any(|name| !self.p().offline(&self.inventory).contains(name))
+            || self.returned(&self.inventory)
         {
             self.reconnect()
         } else {
@@ -395,10 +430,25 @@ impl Studio {
                     let ctl = live.input_control()?;
                     drop(guard);
                     ctl.edit(edit)?;
+                    // A new channel starts without sources in the engine.
+                    // Open any it was created with, such as the soundboard.
+                    if let Edit::Add = other {
+                        let index = plan.inputs.len() - 1;
+                        let sources = plan.inputs[index].sources.clone();
+                        if !sources.is_empty() {
+                            if let Err(e) = ctl.edit(ChannelEdit::Sources { index, sources }) {
+                                let _ = ctl.edit(ChannelEdit::Remove { index });
+                                return Err(e);
+                            }
+                        }
+                    }
                 }
             }
         }
         std::mem::swap(&mut self.w.profile, &mut next);
+        if !self.simulated {
+            self.note_unopened();
+        }
         if resolve {
             self.poll();
         }
@@ -523,6 +573,62 @@ impl Studio {
             self.cables = self.audio.cables.lock().ok().map(|c| c.status())
         }
     }
+    /// Attach the cables saved last session before audio starts, so mixes
+    /// open their cable outputs straight away.
+    fn restore_cables(&mut self) {
+        let saved = self.w.cables;
+        if saved == 0 {
+            return;
+        }
+        let Some(status) = self.cables.clone() else {
+            return;
+        };
+        let problem = if !status.supported {
+            // Without USBip there is nothing to retry. Stop asking every launch.
+            self.w.cables = 0;
+            Some(status.message)
+        } else {
+            // Keep the saved count after a failure, so the next launch retries.
+            self.connect_cables(saved).err()
+        };
+        if let Some(e) = problem {
+            if !self.warning.is_empty() {
+                self.warning.push(' ');
+            }
+            self.warning.push_str(&format!(
+                "Could not reconnect your virtual cables. {e} Open Virtual devices to try again."
+            ));
+        }
+    }
+    /// Attach or release cables, then wait until the system lists exactly
+    /// the attached ones. Windows adds a cable's endpoints a moment after
+    /// USB/IP reports the attachment.
+    fn connect_cables(&mut self, n: usize) -> Result<()> {
+        use std::time::{Duration, Instant};
+        let mut cables = self
+            .audio
+            .cables
+            .lock()
+            .map_err(|_| "Virtual devices unavailable")?;
+        let before = cables.status().count;
+        let result = cables.set_count(n);
+        drop(cables);
+        self.check_cables();
+        let attached = self.cables.as_ref().map_or(0, |c| c.count);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if cables_listed(&audio::hardware(), attached, before) {
+                return result;
+            }
+            if Instant::now() >= deadline {
+                return result.and(Err(
+                    "The system is still adding the cables. Choose Refresh devices in a moment."
+                        .into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
     pub fn resize(&mut self, n: usize) -> Result<()> {
         if self.simulated {
             return Err("Cable attachment is disabled in the visual fixture.".into());
@@ -532,14 +638,10 @@ impl Studio {
             .lock()
             .map_err(|_| "Audio unavailable")?
             .take();
-        let result = self
-            .audio
-            .cables
-            .lock()
-            .map_err(|_| "Virtual devices unavailable")?
-            .set_count(n);
-        self.check_cables();
+        let result = self.connect_cables(n);
+        self.w.cables = self.cables.as_ref().map_or(0, |c| c.count);
         self.inventory = audio::inventory();
+        self.w.profile.rebind_cables(&self.inventory);
         self.reconnect();
         if n > 0 && result.is_ok() {
             self.w.finish_cables = false
@@ -603,5 +705,119 @@ impl Studio {
                 Edit::Sources(i)
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cable(id: &str, name: &str) -> Device {
+        device(id, name)
+    }
+    fn attached(n: usize) -> Inventory {
+        let mut inv = Inventory::default();
+        for k in 1..=n {
+            inv.outputs.push(cable(
+                &format!("out{k}"),
+                &format!("Speakers (HYPEWave Cable {k})"),
+            ));
+            inv.inputs.push(cable(
+                &format!("in{k}"),
+                &format!("Microphone (HYPEWave Cable {k})"),
+            ));
+        }
+        inv
+    }
+
+    #[test]
+    fn waits_for_both_ends_of_new_cables_and_for_released_ones_to_go() {
+        assert!(cables_listed(&attached(0), 0, 0));
+        assert!(cables_listed(&attached(2), 2, 0));
+        assert!(!cables_listed(&attached(1), 2, 0));
+        let mut half = attached(2);
+        half.inputs.pop();
+        assert!(!cables_listed(&half, 2, 0));
+        assert!(!cables_listed(&attached(2), 1, 2));
+        assert!(cables_listed(&attached(1), 1, 2));
+        // A stale cable from an earlier count is not waited on.
+        assert!(cables_listed(&attached(3), 1, 1));
+    }
+
+    #[test]
+    fn saved_routes_follow_a_cable_whose_endpoint_changed() {
+        let mut p = Profile::new(Layout::Default);
+        let old_out = cable("old-out", "Speakers (HYPEWave Cable 2)");
+        let old_in = cable("old-in", "Microphone (HYPEWave Cable 1)");
+        let gone = cable("gone", "Speakers (HYPEWave Cable 4)");
+        p.mixes[1].devices.push(old_out.clone());
+        p.mixes[2].devices.push(gone.clone());
+        p.channels[0].bus.devices.push(old_in);
+        p.device_levels.insert(old_out.id.clone(), level(0.5));
+        let mut inv = attached(2);
+        // A device that kept its ID is left alone.
+        let kept = inv.outputs[0].clone();
+        p.mixes[0].devices.push(kept.clone());
+        p.rebind_cables(&inv);
+        assert_eq!(p.mixes[0].devices.last(), Some(&kept));
+        assert_eq!(p.mixes[1].devices.last(), Some(&inv.outputs[1]));
+        assert_eq!(p.channels[0].bus.devices.last(), Some(&inv.inputs[0]));
+        // No cable 4 is attached, so that route stays offline.
+        assert_eq!(p.mixes[2].devices.last(), Some(&gone));
+        assert_eq!(p.device_level("out2"), level(0.5));
+        assert!(!p.device_levels.contains_key("old-out"));
+        p.validate().unwrap();
+
+        // Two endpoints claiming the same cable number are ambiguous.
+        let mut q = Profile::new(Layout::Default);
+        q.mixes[1].devices.push(old_out);
+        inv.outputs.push(cable("dup", "HYPEWave Cable 2"));
+        q.rebind_cables(&inv);
+        assert_eq!(q.mixes[1].devices.last().unwrap().id, "old-out");
+    }
+
+    #[test]
+    fn missing_devices_ignore_apps_and_include_the_monitor() {
+        let mut p = Profile::new(Layout::Default);
+        p.channels[0].bus.devices.push(device("mic", "Mic"));
+        p.channels[1]
+            .bus
+            .devices
+            .push(device("app:1:2:game", "Game"));
+        p.mixes[1]
+            .devices
+            .push(cable("out1", "Speakers (HYPEWave Cable 1)"));
+        p.monitor = Some(device("phones", "Headphones"));
+        let mut inv = attached(1);
+        assert_eq!(p.missing(&inv), ["mic", "phones"]);
+        let mut s = Studio::default();
+        s.w.profile = p;
+        s.inventory = attached(1);
+        s.note_unopened();
+        assert_eq!(s.unopened, ["mic", "phones"]);
+        assert!(!s.returned(&attached(2)));
+        inv.inputs.push(device("mic", "Mic"));
+        assert!(s.returned(&inv));
+        inv.outputs.push(device("phones", "Headphones"));
+        assert!(s.p().missing(&inv).is_empty());
+    }
+
+    #[test]
+    fn a_new_soundboard_channel_plays_pads_in_the_running_mixer() {
+        let mut s = Studio::default();
+        let mut p = Profile::new(Layout::Default);
+        for c in &mut p.channels {
+            c.bus.devices.clear();
+        }
+        s.apply(p.clone(), Edit::Layout).unwrap();
+        let gains = vec![1.; p.mixes.len()];
+        p.channels
+            .push(Channel::new("Soundboard", "effects", &gains));
+        s.apply(p, Edit::Add).unwrap();
+        s.board_session(|session| session.play(Some((7, vec![[0.25; 2]; 48_000].into(), false))))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        s.poll();
+        assert!(s.status.running && s.status.peaks.mixes[0][0] > 0.2);
     }
 }

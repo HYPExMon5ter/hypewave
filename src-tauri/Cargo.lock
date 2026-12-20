@@ -3541,6 +3541,7 @@ dependencies = [
  "usbip-audio",
  "uuid",
  "vst3-host",
+ "wait-timeout",
  "walkdir",
  "wasapi",
  "windows 0.62.2",

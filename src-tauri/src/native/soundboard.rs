@@ -118,6 +118,12 @@ impl Mixer {
         if self.board_ui.save_volume.take().is_none() || self.s.simulated {
             return;
         }
+        // A running job copied the board, volume included, before it began
+        // and may be saving it now. A second save from this older copy could
+        // interleave with it and undo the newer edit.
+        if !self.busy.is_empty() {
+            return;
+        }
         if let Some(dir) = &self.s.dir {
             let _ = storage::save_board(dir, &self.s.bank, self.s.p().overlap);
         }

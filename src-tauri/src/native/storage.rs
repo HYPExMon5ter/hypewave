@@ -31,6 +31,8 @@ pub struct Workspace {
     pub usage_id: Option<String>,
     pub cable_dismissed: bool,
     pub finish_cables: bool,
+    /// Virtual cables to connect when HYPEWave opens.
+    pub cables: usize,
 }
 pub fn data_dir() -> Result<PathBuf> {
     dirs::data_dir()

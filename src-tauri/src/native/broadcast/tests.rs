@@ -283,6 +283,14 @@ fn pairing_handles_vb_cable_blackhole_and_scoped_linux_nodes() {
     let pairs = devices::pairs(&inv);
     assert_eq!(pairs.len(), 2);
     assert_eq!(pairs[0].input, inv.inputs[1]);
+    // Windows can name a terminal after the cable instead of "Speakers".
+    for name in [
+        "HYPEWave Cable 4 (HYPEWave Cable 4)",
+        "Speakers (HYPEWave Cable 4)",
+    ] {
+        assert_eq!(devices::native_cable(name), Some(4));
+    }
+    assert_eq!(devices::native_cable("HYPEWave Cable 6"), None);
     assert!(!Pair {
         input: inv.inputs[0].clone(),
         output: inv.outputs[0].clone()

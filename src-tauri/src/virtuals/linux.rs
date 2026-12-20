@@ -40,12 +40,12 @@ pub(super) fn status(count: usize) -> CableStatus {
 
 fn pactl(socket: &Path, args: &[&str]) -> Result<String, String> {
     let program = client().ok_or("pactl unavailable")?;
-    let output = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .arg("--server")
         .arg(format!("unix:{}", socket.display()))
-        .args(args)
-        .output()
-        .map_err(|e| format!("Could not run pactl. {e}"))?;
+        .args(args);
+    let output = super::run_bounded(command, "pactl")?;
     if !output.status.success() {
         return Err(format!(
             "pactl failed ({}). {}",

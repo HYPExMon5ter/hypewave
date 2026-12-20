@@ -18,7 +18,9 @@ enum Cable {
 
 fn cable(name: &str, output: bool) -> Option<Cable> {
     let label = name.trim().to_ascii_lowercase();
-    if let Some((_, rest)) = label.split_once("hypewave cable ") {
+    // Windows names an endpoint "<terminal> (<device>)". The terminal can be
+    // a generic "Speakers" or the cable's own name, so read the last mention.
+    if let Some((_, rest)) = label.rsplit_once("hypewave cable ") {
         let number = rest.trim_end_matches(')').trim().parse::<u8>().ok()?;
         return (1..=5).contains(&number).then_some(Cable::Native(number));
     }
@@ -39,6 +41,14 @@ fn cable(name: &str, output: bool) -> Option<Cable> {
         return Some(Cable::Vb(base.to_owned()));
     }
     None
+}
+
+/// The number of a HYPEWave cable endpoint, on either side.
+pub(crate) fn native_cable(name: &str) -> Option<u8> {
+    match cable(name, true) {
+        Some(Cable::Native(n)) => Some(n),
+        _ => None,
+    }
 }
 
 pub(super) fn known_output(d: &Device) -> bool {

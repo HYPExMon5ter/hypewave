@@ -167,11 +167,9 @@ fn descriptor(number: usize) -> Result<Uac2Config, String> {
 // Use the same CLI contract as usbip_audio::usbip_exe, adding CREATE_NO_WINDOW
 // for the GUI process. No shell, installer, persistent attachment or remote host.
 fn run(client: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(client)
-        .args(args)
-        .creation_flags(0x0800_0000)
-        .output()
-        .map_err(|e| format!("Could not run usbip-win2. {e}"))?;
+    let mut command = Command::new(client);
+    command.args(args).creation_flags(0x0800_0000);
+    let output = super::run_bounded(command, "usbip-win2")?;
     if !output.status.success() {
         return Err(format!(
             "USB/IP failed ({}). {}",

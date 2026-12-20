@@ -644,6 +644,68 @@ impl Profile {
             .map(|d| d.name.clone())
             .collect()
     }
+    /// IDs of the inputs and outputs in use that the device list does not
+    /// show. App sources come and go with their apps and are not included.
+    pub fn missing<'a>(&'a self, inv: &Inventory) -> Vec<&'a str> {
+        self.sources()
+            .filter(|d| !d.id.starts_with("app:") && !available(inv, &d.id, false))
+            .chain(
+                (0..self.mixes.len())
+                    .flat_map(|j| self.outputs(j))
+                    .filter(|d| !available(inv, &d.id, true)),
+            )
+            .map(|d| d.id.as_str())
+            .collect()
+    }
+    /// Point saved HYPEWave cable endpoints at the ones attached this session.
+    /// Linux cables get new IDs every session, and Windows can give a
+    /// reattached cable a new endpoint. Only a single listed endpoint with the
+    /// same cable number and direction replaces an offline one.
+    pub fn rebind_cables(&mut self, inv: &Inventory) {
+        use super::broadcast::native_cable;
+        let mut used: HashSet<String> = self
+            .mixes
+            .iter()
+            .chain(self.channels.iter().map(|c| &c.bus))
+            .flat_map(|b| &b.devices)
+            .map(|d| d.id.clone())
+            .collect();
+        let mut moved = Vec::new();
+        // A mix destination or channel source is used once. The monitor and
+        // the priority list can name a device that a mix also uses.
+        let mut rebind = |d: &mut Device, out: bool, exclusive: bool| {
+            let Some(n) = native_cable(&d.name) else {
+                return;
+            };
+            if available(inv, &d.id, out) {
+                return;
+            }
+            let listed = if out { &inv.outputs } else { &inv.inputs };
+            let mut same = listed.iter().filter(|x| native_cable(&x.name) == Some(n));
+            let (Some(now), None) = (same.next(), same.next()) else {
+                return;
+            };
+            if exclusive && !used.insert(now.id.clone()) {
+                return;
+            }
+            moved.push((std::mem::replace(&mut d.id, now.id.clone()), now.id.clone()));
+            d.name.clone_from(&now.name);
+        };
+        for d in self.mixes.iter_mut().flat_map(|m| &mut m.devices) {
+            rebind(d, true, true)
+        }
+        for d in self.channels.iter_mut().flat_map(|c| &mut c.bus.devices) {
+            rebind(d, false, true)
+        }
+        for d in self.monitor.iter_mut().chain(&mut self.smart_switch) {
+            rebind(d, true, false)
+        }
+        for (old, new) in moved {
+            if let Some(level) = self.device_levels.remove(&old) {
+                self.device_levels.insert(new, level);
+            }
+        }
+    }
 }
 pub fn available(inv: &Inventory, id: &str, out: bool) -> bool {
     if out {

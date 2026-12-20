@@ -1,4 +1,5 @@
-//! Session-only audio cables. Neither discovery nor app startup creates a device.
+//! Audio cables owned by the running app. Discovery never creates a device; the
+//! desktop app asks for its saved count at startup and releases them at exit.
 //! All operations that touch the OS must run on a control thread, outside callbacks.
 
 #[cfg(target_os = "linux")]
@@ -65,6 +66,53 @@ impl Cables {
             Err(self.status().message)
         }
     }
+}
+
+/// Run a cable tool and collect its output. A stalled driver or audio server
+/// must not hold the cable lock forever, which would also block exit. The
+/// tool is stopped once the deadline passes.
+#[cfg(any(windows, target_os = "linux"))]
+fn run_bounded(
+    mut command: std::process::Command,
+    name: &str,
+) -> Result<std::process::Output, String> {
+    use std::{io::Read, process::Stdio, thread, time::Duration};
+    use wait_timeout::ChildExt;
+    const DEADLINE: Duration = Duration::from_secs(30);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not run {name}. {e}"))?;
+    // Drain both pipes while waiting, so a long listing cannot fill one.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    let status = match child.wait_timeout(DEADLINE) {
+        Ok(Some(status)) => status,
+        Ok(None) | Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "{name} did not finish within {} seconds.",
+                DEADLINE.as_secs()
+            ));
+        }
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
 }
 
 #[cfg(any(windows, target_os = "linux", test))]
