@@ -102,6 +102,22 @@ fn endpoint(list: &mut Vec<Endpoint>, health: &Health, warning: String) -> Healt
     local
 }
 type Play = Option<(u32, Arc<[Frame]>, bool)>;
+/// Level snapshots on their way to the mixer thread. The mixer hands back
+/// each snapshot it replaces, and the next update frees it on the control
+/// side, so moving a fader never frees memory on the audio thread.
+#[derive(Default)]
+pub(crate) struct Mailbox {
+    next: Option<Levels>,
+    retired: Option<Levels>,
+}
+impl Mailbox {
+    /// Queue a snapshot. Returns what the caller should drop after unlocking.
+    fn post(&mut self, levels: Levels) -> [Option<Levels>; 2] {
+        // The mixer only retires a snapshot after taking a new one, and every
+        // new one clears this slot first. So the mixer always finds it empty.
+        [self.next.replace(levels), self.retired.take()]
+    }
+}
 const MAX_PAD_COMMANDS: usize = 16;
 pub struct Session {
     pub sound_check: SoundCheck,
@@ -109,7 +125,7 @@ pub struct Session {
     output_control: Option<Arc<OutputControl>>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
-    levels: Arc<Mutex<Option<Levels>>>,
+    levels: Arc<Mutex<Mailbox>>,
     play: mpsc::SyncSender<PadCommand>,
     status: Arc<Mutex<Status>>,
 }
@@ -126,7 +142,7 @@ impl Session {
         let (tx, rx) = mpsc::sync_channel(MAX_PAD_COMMANDS);
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(Status::default()));
-        let levels = Arc::new(Mutex::new(None));
+        let levels = Arc::new(Mutex::new(Mailbox::default()));
         let health = Health::default();
         let sound_check = SoundCheck::default();
         let mut session = Session {
@@ -262,7 +278,7 @@ impl Graph {
     fn run(
         &mut self,
         mut levels: Levels,
-        pending: &Mutex<Option<Levels>>,
+        pending: &Mutex<Mailbox>,
         stop: &AtomicBool,
         rx: mpsc::Receiver<PadCommand>,
         status: &Mutex<Status>,
@@ -283,8 +299,8 @@ impl Graph {
         while !stop.load(Ordering::Acquire) {
             self.outputs.begin();
             if let Ok(mut slot) = pending.try_lock() {
-                if let Some(new) = slot.take() {
-                    levels = new;
+                if let Some(new) = slot.next.take() {
+                    slot.retired = Some(std::mem::replace(&mut levels, new));
                 }
                 changed |= self
                     .inputs
@@ -465,6 +481,23 @@ mod tests {
         let switched = s.status();
         assert_eq!(switched.peaks.mixes[0], [0.; 2]);
         assert!(switched.peaks.mixes[1][1] > 0.035);
+    }
+    #[test]
+    fn replaced_levels_are_handed_back_for_the_control_side_to_free() {
+        let p = plan("tone");
+        let s = Session::start(p.clone()).unwrap();
+        s.update(p.levels.clone()).unwrap();
+        thread::sleep(Duration::from_millis(40));
+        {
+            let mailbox = s.levels.lock().unwrap();
+            assert!(mailbox.next.is_none() && mailbox.retired.is_some());
+        }
+        let mut mailbox = Mailbox {
+            next: None,
+            retired: Some(p.levels.clone()),
+        };
+        let [next, retired] = mailbox.post(p.levels);
+        assert!(next.is_none() && retired.is_some() && mailbox.retired.is_none());
     }
     #[test]
     fn board_can_play_and_stop_in_memory() {

@@ -23,6 +23,25 @@ struct Source {
     target: platform::Target,
 }
 
+/// Asks a capture thread to finish. On Windows it also wakes a thread that
+/// is waiting for audio, so an idle capture sleeps until there is work.
+#[derive(Default)]
+pub struct Stop {
+    flag: AtomicBool,
+    #[cfg(windows)]
+    wake: platform::Wake,
+}
+impl Stop {
+    pub fn request(&self) {
+        self.flag.store(true, Ordering::Release);
+        #[cfg(windows)]
+        self.wake.signal();
+    }
+    pub fn requested(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+}
+
 // The OS start time distinguishes a recycled PID from a paused application.
 // Do not serialize executable paths or accept an arbitrary PID from the UI.
 fn game_folder(path: &str) -> bool {
@@ -106,7 +125,7 @@ fn list_current_thread() -> Result<Vec<Device>, String> {
 pub fn capture(
     id: &str,
     feed: Feed,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     ready: Sender<Result<(), String>>,
 ) -> Result<(), String> {
     #[cfg(windows)]
@@ -116,7 +135,7 @@ pub fn capture(
         .into_iter()
         .find(|s| s.device.id == id)
         .ok_or(UNAVAILABLE)?;
-    if stop.load(Ordering::Acquire) {
+    if stop.requested() {
         return Ok(());
     }
     platform::run(source.target, feed, stop, ready)

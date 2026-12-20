@@ -4,7 +4,7 @@ use crate::audio::{Health, Reader};
 use crate::dsp::Block;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicUsize, Ordering},
     mpsc, Arc, OnceLock,
 };
 use std::thread;
@@ -12,14 +12,14 @@ use std::thread;
 const OFF: usize = usize::MAX;
 
 struct Tap {
-    stop: Arc<AtomicBool>,
+    stop: Arc<crate::apps::Stop>,
     target: Arc<AtomicUsize>,
     error: Arc<OnceLock<String>>,
 }
 impl Drop for Tap {
     fn drop(&mut self) {
         self.target.store(OFF, Ordering::Release);
-        self.stop.store(true, Ordering::Release);
+        self.stop.request();
     }
 }
 struct Port {
@@ -130,7 +130,7 @@ impl Registry {
                 t.target.store(channel, Ordering::Release);
                 continue;
             }
-            let stop = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(crate::apps::Stop::default());
             let target = Arc::new(AtomicUsize::new(channel));
             let error = Arc::new(OnceLock::new());
             let tap = Tap {
@@ -148,7 +148,7 @@ impl Registry {
                 .spawn(move || {
                     let (ready, _rx) = mpsc::channel();
                     let result = crate::apps::capture(&key, feed, stop.clone(), ready);
-                    if !stop.load(Ordering::Acquire) {
+                    if !stop.requested() {
                         let label = key.splitn(4, ':').nth(3).unwrap_or("App");
                         let detail = result.err().unwrap_or_else(|| "Audio stopped".into());
                         let _ = error.set(format!("{label} · {detail}"));

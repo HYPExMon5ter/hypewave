@@ -6,11 +6,11 @@ use wasapi::{
 use windows::{
     core::{Owned, PWSTR},
     Win32::{
-        Foundation::{FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::Threading::{
-            GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, WaitForMultipleObjects,
-            WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SYNCHRONIZE,
+            CreateEventW, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, SetEvent,
+            WaitForMultipleObjects, WaitForSingleObject, INFINITE, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         },
     },
 };
@@ -30,6 +30,37 @@ impl Drop for Com {
     fn drop(&mut self) {
         // SAFETY: enter succeeded on this thread. WASAPI objects have already dropped.
         unsafe { wasapi::deinitialize() }
+    }
+}
+
+/// A manual-reset event that `Stop::request` sets. Stored as an address,
+/// because a HANDLE is neither Send nor Sync. Without one, capture falls back
+/// to checking for a stop request every 25 ms.
+pub(super) struct Wake(Option<usize>);
+impl Default for Wake {
+    fn default() -> Self {
+        // SAFETY: no security attributes or name. The handle is owned here.
+        let event = unsafe { CreateEventW(None, true, false, None) };
+        Self(event.ok().map(|h| h.0 as usize))
+    }
+}
+impl Wake {
+    fn handle(&self) -> Option<HANDLE> {
+        self.0.map(|raw| HANDLE(raw as _))
+    }
+    pub(super) fn signal(&self) {
+        if let Some(event) = self.handle() {
+            // SAFETY: the event stays open until this Wake drops.
+            let _ = unsafe { SetEvent(event) };
+        }
+    }
+}
+impl Drop for Wake {
+    fn drop(&mut self) {
+        if let Some(event) = self.handle() {
+            // SAFETY: this Wake created the event and is its only owner.
+            let _ = unsafe { CloseHandle(event) };
+        }
     }
 }
 
@@ -132,7 +163,7 @@ pub(super) fn sources() -> Result<Vec<Source>, String> {
 pub(super) fn run(
     target: Target,
     mut feed: Feed,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     ready: Sender<Result<(), String>>,
 ) -> Result<(), String> {
     let _com = Com::enter()?;
@@ -150,12 +181,18 @@ pub(super) fn run(
         .map_err(audio_error)?;
     let event = client.set_get_eventhandle().map_err(audio_error)?;
     let capture = client.get_audiocaptureclient().map_err(audio_error)?;
-    let handles = [*target.process, event.as_handle()];
+    let wake = stop.wake.handle();
+    let all = [*target.process, event.as_handle(), wake.unwrap_or_default()];
+    let (handles, timeout) = if wake.is_some() {
+        (&all[..], INFINITE)
+    } else {
+        (&all[..2], 25)
+    };
     // SAFETY: target retains the original process handle throughout activation.
     if unsafe { WaitForSingleObject(handles[0], 0) } != WAIT_TIMEOUT {
         return Err(UNAVAILABLE.into());
     }
-    if stop.load(Ordering::Acquire) {
+    if stop.requested() {
         return Ok(());
     }
 
@@ -167,20 +204,21 @@ pub(super) fn run(
     if ready.send(Ok(())).is_err() {
         return Ok(());
     }
-    while !stop.load(Ordering::Acquire) {
-        // SAFETY: both owners live through this loop. Process exit takes
+    while !stop.requested() {
+        // SAFETY: all owners live through this loop. Process exit takes
         // priority over audio, and idle applications need not send packets.
-        let state = unsafe { WaitForMultipleObjects(&handles, false, 25) };
+        // A stop request sets the last event.
+        let state = unsafe { WaitForMultipleObjects(handles, false, timeout) };
         if state == WAIT_OBJECT_0 {
             return Err(UNAVAILABLE.into());
         }
-        if state == WAIT_TIMEOUT {
+        if state == WAIT_TIMEOUT || state.0 == WAIT_OBJECT_0.0 + 2 {
             continue;
         }
         if state.0 != WAIT_OBJECT_0.0 + 1 {
             return Err("Lost the Windows audio event.".into());
         }
-        while !stop.load(Ordering::Acquire) {
+        while !stop.requested() {
             let n = capture
                 .get_next_packet_size()
                 .map_err(audio_error)?

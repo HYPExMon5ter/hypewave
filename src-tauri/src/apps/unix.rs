@@ -36,7 +36,7 @@ pub(super) fn sources() -> Result<Vec<Source>, String> {
 pub(super) fn run(
     target: Target,
     mut feed: Feed,
-    stop: Arc<AtomicBool>,
+    stop: Arc<super::Stop>,
     ready: Sender<Result<(), String>>,
 ) -> Result<(), String> {
     // Keep the backend's discovered scope and generation. Requests default to
@@ -64,12 +64,12 @@ pub(super) fn run(
         if stream.output_format().map(AsRef::as_ref) != Some(&format) {
             return Err("The app did not provide the requested stereo format.".into());
         }
-        if stop.load(Ordering::Acquire) || ready.send(Ok(())).is_err() {
+        if stop.requested() || ready.send(Ok(())).is_err() {
             return Ok(());
         }
         const BLOCK: usize = 240;
         let mut buffer = [0; BLOCK * FRAME_BYTES];
-        while !stop.load(Ordering::Acquire) {
+        while !stop.requested() {
             let data = stream
                 .read_into(&mut buffer, BLOCK, Duration::from_millis(25))
                 .map_err(|e| format!("Could not read app audio. {e:?}"))?;

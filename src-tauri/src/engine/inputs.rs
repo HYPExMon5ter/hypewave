@@ -74,12 +74,12 @@ enum Source {
 }
 
 struct Tap {
-    stop: Arc<AtomicBool>,
+    stop: Arc<crate::apps::Stop>,
     worker: Option<JoinHandle<()>>,
 }
 impl Drop for Tap {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.request();
         let until = Instant::now() + Duration::from_millis(250);
         if let Some(worker) = self.worker.take() {
             while !worker.is_finished() && Instant::now() < until {
@@ -111,7 +111,7 @@ impl Source {
                     format!("{name} stopped. Refresh and reselect the app to reconnect.");
                 let (feed, reader) = audio::app_pipe(&local);
                 let (ready, started) = mpsc::channel();
-                let running = Arc::new(AtomicBool::new(false));
+                let running = Arc::new(crate::apps::Stop::default());
                 let stop = running.clone();
                 let key = id.to_owned();
                 let worker = thread::Builder::new()
@@ -119,7 +119,7 @@ impl Source {
                     .spawn(move || {
                         let outcome =
                             crate::apps::capture(&key, feed, running.clone(), ready.clone());
-                        if !running.load(Ordering::Acquire) {
+                        if !running.requested() {
                             local.failed.store(true, Ordering::Release);
                             let _ = ready.send(Err(outcome
                                 .err()
@@ -335,7 +335,7 @@ impl InputControl {
 
     pub(super) fn update(
         &self,
-        pending: &Mutex<Option<Levels>>,
+        pending: &Mutex<super::Mailbox>,
         mut levels: Levels,
     ) -> Result<(), String> {
         let layout = self.layout.lock().unwrap();
@@ -344,7 +344,8 @@ impl InputControl {
         if self.stop.load(Ordering::Acquire) {
             return Err("Mixer stopped".into());
         }
-        *pending.lock().unwrap() = Some(levels);
+        let replaced = pending.lock().unwrap().post(levels);
+        drop(replaced);
         Ok(())
     }
     pub(super) fn sync_apps(&self, routes: Vec<Vec<String>>) -> Result<(), String> {
