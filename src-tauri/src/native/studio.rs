@@ -10,7 +10,7 @@ use hypewave::{
     board::Bank,
     engine::{ChannelEdit, Session, Status},
     plugins,
-    virtuals::{CableStatus, Cables},
+    virtuals::{self, CableStatus, Cables},
     Device,
 };
 use std::{
@@ -602,7 +602,10 @@ impl Studio {
     }
     /// Attach or release cables, then wait until the system lists exactly
     /// the attached ones. Windows adds a cable's endpoints a moment after
-    /// USB/IP reports the attachment.
+    /// USB/IP reports the attachment, and installs it first the very first
+    /// time, which took 12 seconds in testing. As each cable's microphone
+    /// appears Windows may make it the default communications device, so
+    /// give the earlier defaults back while waiting.
     fn connect_cables(&mut self, n: usize) -> Result<()> {
         use std::time::{Duration, Instant};
         let mut cables = self
@@ -611,23 +614,28 @@ impl Studio {
             .lock()
             .map_err(|_| "Virtual devices unavailable")?;
         let before = cables.status().count;
+        let defaults = virtuals::Defaults::save();
         let result = cables.set_count(n);
         drop(cables);
         self.check_cables();
         let attached = self.cables.as_ref().map_or(0, |c| c.count);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if cables_listed(&audio::hardware(), attached, before) {
-                return result;
-            }
-            if Instant::now() >= deadline {
-                return result.and(Err(
-                    "The system is still adding the cables. Choose Refresh devices in a moment."
-                        .into(),
-                ));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let listed = loop {
+            let listed = cables_listed(&audio::hardware(), attached, before);
+            if listed || Instant::now() >= deadline {
+                break listed;
             }
             std::thread::sleep(Duration::from_millis(250));
+        };
+        if let Err(e) = defaults.restore() {
+            eprintln!("Could not restore the default audio devices: {e}");
         }
+        if !listed {
+            return result.and(Err(
+                "The system is still adding the cables. Choose Refresh devices in a moment.".into(),
+            ));
+        }
+        result
     }
     pub fn resize(&mut self, n: usize) -> Result<()> {
         if self.simulated {

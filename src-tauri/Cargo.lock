@@ -3545,6 +3545,7 @@ dependencies = [
  "walkdir",
  "wasapi",
  "windows 0.62.2",
+ "windows-core 0.62.2",
  "windows-version",
  "winreg",
  "zip",

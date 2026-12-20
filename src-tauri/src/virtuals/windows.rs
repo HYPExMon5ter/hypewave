@@ -8,6 +8,7 @@ use usbip_audio::uac2::{Uac2Config, Uac2Device, Uac2Streams};
 use usbip_audio::{usbip_exe, MonotonicClock, Server};
 use winreg::{enums::*, RegKey};
 
+pub(super) mod defaults;
 pub(super) mod setup;
 
 // https://pid.codes/1209/0001/ is non-unique and reserved for PRIVATE TESTS ONLY.
@@ -96,9 +97,9 @@ fn availability(
         (Ok(pid), Ok(Some(_))) => {
             result.supported = true;
             if pid == TEST_PID {
-                "Experimental local USB audio for private testing only. Uses the shared test ID 1209:0001. Windows may switch default devices when cables connect.".into()
+                "Experimental local USB audio for private testing only. Uses the shared test ID 1209:0001.".into()
             } else {
-                "Experimental local USB audio. Windows may switch default devices when cables connect. Refresh devices after connecting.".into()
+                "Experimental local USB audio.".into()
             }
         }
     };
@@ -144,6 +145,12 @@ impl Uac2Streams for Loopback {
             }
         }
     }
+}
+
+/// Whether a USB device name is one of ours, as `descriptor` names it.
+fn is_cable(name: &str) -> bool {
+    name.strip_prefix("HYPEWave Cable ")
+        .is_some_and(|n| n.parse::<u8>().is_ok())
 }
 
 fn descriptor(number: usize) -> Result<Uac2Config, String> {
@@ -309,5 +316,14 @@ mod tests {
         assert!(!owns_port(list, 1, url));
         assert!(!owns_port(list, 3, url));
         assert!(!owns_port(list, 2, "usbip://127.0.0.1:4321/1-1"));
+    }
+
+    #[test]
+    fn recognizes_cables_by_their_usb_name_only() {
+        let named = descriptor(3).unwrap().product;
+        assert!(is_cable(&named));
+        assert!(!is_cable("HYPEWave Cable"));
+        assert!(!is_cable("Microphone (HYPEWave Cable 1)"));
+        assert!(!is_cable("Elgato Wave:3"));
     }
 }

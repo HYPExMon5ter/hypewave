@@ -68,6 +68,32 @@ impl Cables {
     }
 }
 
+/// The system's default devices, saved before cables connect. Windows gives
+/// a newly connected microphone the communications role unless someone chose
+/// that role by hand. Restore once the cables are listed.
+pub struct Defaults {
+    #[cfg(windows)]
+    saved: windows::defaults::Saved,
+}
+
+impl Defaults {
+    pub fn save() -> Self {
+        Self {
+            #[cfg(windows)]
+            saved: windows::defaults::save(),
+        }
+    }
+
+    /// Give back every default role a cable took since `save`.
+    pub fn restore(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        return self.saved.restore();
+
+        #[cfg(not(windows))]
+        Ok(())
+    }
+}
+
 /// Run a cable tool and collect its output. A stalled driver or audio server
 /// must not hold the cable lock forever, which would also block exit. The
 /// tool is stopped once the deadline passes.
