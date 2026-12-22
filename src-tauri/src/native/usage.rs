@@ -68,7 +68,7 @@ impl Mixer {
             return;
         };
         self.next_ping = Some(Instant::now() + Duration::from_secs(900));
-        cx.background_spawn(async move {
+        background(cx, move || {
             if let Ok(client) = reqwest::blocking::Client::builder()
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
@@ -77,6 +77,7 @@ impl Mixer {
             {
                 let _ = ping(&client, domain, body).send();
             }
+            Ok(())
         })
         .detach();
     }

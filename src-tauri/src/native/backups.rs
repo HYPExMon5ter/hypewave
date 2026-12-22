@@ -184,8 +184,7 @@ impl Mixer {
         let profile = self.s.p().clone();
         let bank = self.s.bank.clone();
         let last = self.backups.last_print;
-        let worker =
-            cx.background_spawn(async move { snapshot(&dir, profile, bank, manual, last) });
+        let worker = background(cx, move || snapshot(&dir, profile, bank, manual, last));
         cx.spawn(async move |this, cx| {
             let saved = worker.await;
             let _ = this.update(cx, |v, cx| {

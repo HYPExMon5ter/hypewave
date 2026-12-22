@@ -75,7 +75,7 @@ impl Mixer {
         self.error.clear();
         self.info = "Editing live audio. Close the plugin window to save its settings.".into();
         let s = self.s.clone();
-        let job = cx.background_spawn(async move { s.open_editor(i, j)?.wait() });
+        let job = background(cx, move || s.open_editor(i, j)?.wait());
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |v, cx| {

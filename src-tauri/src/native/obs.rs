@@ -222,7 +222,7 @@ impl Mixer {
         self.obs.notice.clear();
         self.obs.failed = false;
         let task = cx.background_spawn(async move {
-            let outcome = run_job(&dir, job, &mut connection, previous);
+            let outcome = jobs::guarded(|| run_job(&dir, job, &mut connection, previous));
             connection.take_if(|c| c.lost());
             let entries = snapshot::list(&dir);
             (outcome, connection, entries)

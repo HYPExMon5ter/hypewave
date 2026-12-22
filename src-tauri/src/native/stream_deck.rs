@@ -158,7 +158,7 @@ impl Mixer {
         let profile = self.s.p().clone();
         let bank = self.s.bank.clone();
         // Exporting only reads a copy. The mixer stays usable behind the dialog.
-        let task = cx.background_spawn(async move {
+        let task = background(cx, move || {
             if installer {
                 return save("streamDeckPlugin", INSTALLER);
             }

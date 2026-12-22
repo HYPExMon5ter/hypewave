@@ -153,7 +153,7 @@ impl Mixer {
         self.check.playing = Some(token.clone());
         let cancel = token.clone();
         let take = self.check.take.clone();
-        let job = cx.background_spawn(async move {
+        let job = background(cx, move || {
             if let Some(clip) = pad {
                 play(id, clip.preview(master)?, output.gain, &cancel)
             } else {

@@ -13,6 +13,7 @@ mod effects;
 mod guides;
 mod hardware;
 mod icons;
+mod jobs;
 mod mixer;
 mod obs;
 mod panels;
@@ -34,6 +35,7 @@ use gpui::{
     MouseButton, SharedString, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use hypewave::{plugins, Device};
+use jobs::background;
 use profile::*;
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -510,7 +512,7 @@ impl Mixer {
                 let writer = self.writer.clone();
                 self.revision += 1;
                 let n = self.revision;
-                let save = cx.background_spawn(async move { writer.save(n, &data, &dir) });
+                let save = background(cx, move || writer.save(n, &data, &dir));
                 cx.spawn(async move |this, cx| {
                     let result = save.await;
                     let _ = this.update(cx, |v, cx| {
@@ -537,7 +539,7 @@ impl Mixer {
             && Instant::now() >= self.scan_due
         {
             self.auto_scan = true;
-            let scan = cx.background_spawn(async { hypewave::apps::list() });
+            let scan = background(cx, hypewave::apps::list);
             cx.spawn(async move |this, cx| {
                 let result = scan.await;
                 let _ = this.update(cx, |v, cx| {
@@ -647,16 +649,13 @@ impl Mixer {
         self.error.clear();
         self.info.clear();
         let mut data = self.s.clone();
-        let worker = cx.background_spawn(async move {
-            let result = job(&mut data);
-            (data, result)
-        });
+        let worker = background(cx, move || job(&mut data).map(|value| (data, value)));
         cx.spawn(async move |this, cx| {
-            let (data, result) = worker.await;
+            let result = worker.await;
             let _ = this.update(cx, |v, cx| {
                 v.busy.clear();
                 match result {
-                    Ok(value) => {
+                    Ok((data, value)) => {
                         v.s = data;
                         v.selected = v.selected.min(v.s.p().channels.len() - 1);
                         done(v, value, cx);

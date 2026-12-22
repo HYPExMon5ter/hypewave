@@ -521,7 +521,7 @@ impl Mixer {
         self.error.clear();
         let s = self.s.clone();
         let (tx, rx) = async_channel::unbounded();
-        let job = cx.background_spawn(async move {
+        let job = background(cx, move || {
             s.setup_usbip(|p| tx.try_send(p).map_err(|_| "HYPEWave closed.".into()))
         });
         cx.spawn(async move |this, cx| {
