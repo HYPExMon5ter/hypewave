@@ -169,10 +169,15 @@ fn pending_pair_never_transmits_pcm_and_can_be_replaced() {
     let cipher = wire::Cipher::sender(&invitation).unwrap();
     let pending = port.send(0, invitation).unwrap();
     let mut bytes = [0; wire::SIZE];
-    let deadline = Instant::now() + Duration::from_millis(650);
     let mut hellos = 0;
+    // Watch for a while from the first packet on. A busy computer can take its
+    // time to send that one.
+    let mut deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
         if let Ok((n, addr)) = socket.recv_from(&mut bytes) {
+            if hellos == 0 {
+                deadline = Instant::now() + Duration::from_millis(650);
+            }
             assert!(n < wire::SIZE);
             assert_eq!(bytes[20], wire::HELLO);
             hellos += 1;
