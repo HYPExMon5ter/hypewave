@@ -1,6 +1,5 @@
 use crate::audio::{self, Feed, Health, Reader};
 use crate::dsp::{Block, Frame, Levels, Mixer, Peaks, FRAMES, RATE, SILENCE};
-use crate::plugins::Effect;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{
@@ -16,7 +15,7 @@ mod outputs;
 mod pads;
 pub use inputs::{ChannelEdit, InputControl};
 pub use outputs::OutputControl;
-use pads::{PadCommand, Voice};
+use pads::{PadCommand, Sounds, Voice, MAX_VOICES};
 
 #[derive(Clone, Deserialize)]
 pub struct Input {
@@ -127,6 +126,7 @@ pub struct Session {
     join: Option<JoinHandle<()>>,
     levels: Arc<Mutex<Mailbox>>,
     play: mpsc::SyncSender<PadCommand>,
+    sounds: Sounds,
     status: Arc<Mutex<Status>>,
 }
 impl Session {
@@ -153,6 +153,7 @@ impl Session {
             join: None,
             levels: levels.clone(),
             play: tx,
+            sounds: Sounds::default(),
             status: status.clone(),
         };
         let (ready, started) = mpsc::channel();
@@ -215,6 +216,7 @@ impl Session {
         self.input_control()?.sync_apps(routes)
     }
     pub fn status(&self) -> Status {
+        self.sounds.release();
         let mut status = self.status.lock().unwrap();
         if status.running && self.join.as_ref().is_some_and(|j| j.is_finished()) {
             status.running = false;
@@ -290,7 +292,8 @@ impl Graph {
         blocks.resize(levels.channels.len(), SILENCE);
         levels.channels.reserve(32 - levels.channels.len());
         let mut changed = false;
-        let mut voices = Vec::<Voice>::with_capacity(16);
+        // Twice as many, because voices take a block to fade out.
+        let mut voices = Vec::<Voice>::with_capacity(2 * MAX_VOICES);
         let mut commands = Vec::with_capacity(MAX_PAD_COMMANDS);
         let mut phase = 0f32;
         let mut now = Instant::now();
@@ -302,9 +305,7 @@ impl Graph {
                 if let Some(new) = slot.next.take() {
                     slot.retired = Some(std::mem::replace(&mut levels, new));
                 }
-                changed |= self
-                    .inputs
-                    .begin(&mut mixer, &mut levels, &mut blocks, &mut voices);
+                changed |= self.inputs.begin(&mut mixer, &mut levels, &mut blocks);
                 // Snapshot plays under the same guard as the preceding route
                 // changes. On contention, defer both until the next block.
                 commands.extend(rx.try_iter().take(MAX_PAD_COMMANDS));
@@ -531,18 +532,15 @@ mod tests {
             graph.outputs.write(&[sound, sound]);
         }
         for reader in [&mut mic, &mut monitor, &mut returned] {
-            reader.begin(FRAMES);
-            assert_eq!(reader.read_frame(), sound[0]);
+            assert_eq!(reader.take(FRAMES), sound);
         }
         input.failed.store(true, Ordering::Release);
         personal.failed.store(true, Ordering::Release);
         graph.outputs.begin();
         for reader in [&mut mic, &mut monitor] {
-            reader.begin(FRAMES);
-            assert!((0..FRAMES).all(|_| reader.read_frame() == [0.; 2]));
+            assert_eq!(reader.take(FRAMES), SILENCE);
         }
-        returned.begin(FRAMES);
-        assert!((0..FRAMES).all(|_| returned.read_frame() == sound[0]));
+        assert_eq!(returned.take(FRAMES), sound);
         let issues: Vec<_> = endpoints
             .iter()
             .filter(|e| e.failed.load(Ordering::Acquire))
@@ -552,8 +550,7 @@ mod tests {
         stream.failed.store(true, Ordering::Release);
         graph.outputs.begin();
         graph.outputs.write(&[sound, sound]);
-        returned.begin(FRAMES);
-        assert_eq!(returned.read_frame(), [0.; 2]);
+        assert_eq!(returned.take(FRAMES), SILENCE);
     }
     #[test]
     fn startup_with_missing_devices_and_plugin_keeps_working_channels_live() {

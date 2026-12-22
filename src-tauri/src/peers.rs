@@ -326,11 +326,9 @@ impl Port {
         let Some(block) = channels.get_mut(rx.channel) else {
             return;
         };
-        rx.reader.begin(FRAMES);
         if rx.signal.muted.load(Ordering::Acquire) {
             // Keep consuming in step with the sender while muted.
-            let mut discard = SILENCE;
-            rx.reader.add_into(&mut discard);
+            rx.reader.read(FRAMES);
         } else {
             rx.reader.add_into(block);
         }

@@ -276,13 +276,14 @@ fn stream(
     let mut reply = None;
     let mut block = [[0.0; 2]; super::FRAMES];
     let mut wire = [0u8; WIRE];
+    // An editor session pumps native UI on this thread. Keep audio priority
+    // for block processing only. Get it before audio depends on this effect,
+    // because a busy CPU can keep a normal thread waiting for a second.
+    let mut realtime = Some(crate::realtime::Realtime::enter());
     output
         .write_all(b"READY\n")
         .and_then(|_| output.flush())
         .map_err(|e| e.to_string())?;
-    // An editor session pumps native UI on this thread. Keep audio priority
-    // for block processing only.
-    let mut realtime = Some(crate::realtime::Realtime::enter());
     while input.read_exact(&mut wire).is_ok() {
         let open = editor::take_request(&mut wire);
         decode(&wire, &mut block).map_err(|e| e.to_string())?;

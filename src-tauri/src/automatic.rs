@@ -182,7 +182,6 @@ impl Ports {
             let Some(block) = blocks.get_mut(p.target.load(Ordering::Acquire)) else {
                 continue;
             };
-            p.reader.begin(block.len());
             p.reader.add_into(block);
         }
     }

@@ -160,6 +160,8 @@ impl Clip {
     }
 }
 
+const MAX_SECONDS: u64 = 60;
+
 pub fn decode(path: &Path, id: u32) -> Result<Clip, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut hint = Hint::new();
@@ -185,13 +187,10 @@ pub fn decode(path: &Path, id: u32) -> Result<Clip, String> {
         .map_err(|e| e.to_string())?;
     let mut frames = Vec::new();
     // Reserve the whole sound once when the container states its length.
-    if let (Some(n), Some(rate)) = (track.codec_params.n_frames, track.codec_params.sample_rate) {
-        let estimate = (n as f64 * RATE as f64 / rate.max(1) as f64).ceil() as usize;
-        frames.reserve(estimate.min(RATE as usize * 60) + 1);
+    let mut rate = track.codec_params.sample_rate.unwrap_or(RATE);
+    if let Some(n) = track.codec_params.n_frames {
+        frames.reserve(n.min(rate as u64 * MAX_SECONDS) as usize);
     }
-    let mut pos = 0f64;
-    let mut step = 1f64;
-    let mut previous = None;
     // One interleaving buffer for the whole file, grown only for a larger packet.
     let mut samples: Option<SampleBuffer<f32>> = None;
     loop {
@@ -210,44 +209,24 @@ pub fn decode(path: &Path, id: u32) -> Result<Clip, String> {
             Err(e) => return Err(e.to_string()),
         };
         let spec = *decoded.spec();
-        if spec.rate == 0 || spec.channels.count() == 0 {
+        let changed = !frames.is_empty() && spec.rate != rate;
+        if spec.rate == 0 || spec.channels.count() == 0 || changed {
             return Err("Invalid sound format.".into());
         }
-        step = spec.rate as f64 / RATE as f64;
+        rate = spec.rate;
         let needed = decoded.capacity() * spec.channels.count();
         let samples = match &mut samples {
             Some(buffer) if buffer.capacity() >= needed => buffer,
             slot => slot.insert(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)),
         };
         samples.copy_interleaved_ref(decoded);
-        // `pos` is the next output time, measured from the previous input
-        // frame. Each input frame closes the interval that starts there.
-        for s in samples.samples().chunks_exact(spec.channels.count()) {
-            let frame = [s[0], s.get(1).copied().unwrap_or(s[0])];
-            let Some(last) = previous.replace(frame) else {
-                continue;
-            };
-            while pos < 1. {
-                frames.push([
-                    last[0] + (frame[0] - last[0]) * pos as f32,
-                    last[1] + (frame[1] - last[1]) * pos as f32,
-                ]);
-                pos += step;
-                if frames.len() > RATE as usize * 60 {
-                    return Err("Choose a sound no longer than one minute.".into());
-                }
-            }
-            pos -= 1.;
+        let packet = samples.samples().chunks_exact(spec.channels.count());
+        frames.extend(packet.map(|s| [s[0], s.get(1).copied().unwrap_or(s[0])]));
+        if frames.len() as u64 > rate as u64 * MAX_SECONDS {
+            return Err("Choose a sound no longer than one minute.".into());
         }
     }
-    // The final frame lasts one input period. Hold it for the output times
-    // that fall inside that period, so the sound keeps its full length.
-    if let Some(last) = previous {
-        while pos < 1. {
-            frames.push(last);
-            pos += step;
-        }
-    }
+    let frames = crate::resample::sound(frames, rate)?;
     if frames.is_empty() {
         return Err("The sound contains no samples.".into());
     }
@@ -496,7 +475,8 @@ pub(crate) mod tests {
         std::fs::remove_file(path).unwrap();
         let clip = clip.unwrap();
         assert_eq!(clip.audio.len(), 480);
-        assert_eq!(clip.audio[32], [0.25; 2]);
+        let middle = &clip.audio[64..416];
+        assert!(middle.iter().flatten().all(|s| (s - 0.25).abs() < 0.0001));
         b.remove(clip.id);
         assert!(b.get(clip.id).is_err());
     }

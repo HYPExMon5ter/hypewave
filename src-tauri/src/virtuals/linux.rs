@@ -291,14 +291,11 @@ mod tests {
                 out.push([(n as f32 * std::f32::consts::TAU / 48.).sin() * 0.1, 0.]);
             }
             pace(start, tick);
-            first.begin(240);
-            second.begin(240);
-            for _ in 0..240 {
-                let [l, r] = first.read_frame();
+            for ([l, r], other) in first.take(240).into_iter().zip(second.take(240)) {
                 if l.abs() > 0.02 {
                     heard += 1;
                 }
-                if r.abs() > 0.001 || second.read_frame().iter().any(|x| x.abs() > 0.001) {
+                if r.abs() > 0.001 || other.iter().any(|x| x.abs() > 0.001) {
                     leakage += 1;
                 }
             }
@@ -365,13 +362,8 @@ mod tests {
                         .unwrap();
                 }
                 pace(start, tick);
-                first.begin(240);
-                second.begin(240);
-                for _ in 0..240 {
-                    for (i, [l, r]) in [first.read_frame(), second.read_frame()]
-                        .into_iter()
-                        .enumerate()
-                    {
+                for (i, cable) in [&mut first, &mut second].into_iter().enumerate() {
+                    for [l, r] in cable.take(240) {
                         if tick >= 100 && !routes[index][i] && l.abs().max(r.abs()) > 0.001 {
                             leakage += 1;
                         }
@@ -403,13 +395,11 @@ mod tests {
             let mut swapped = 0;
             for tick in 0..240 {
                 pace(start, tick);
-                first.begin(240);
-                second.begin(240);
-                for _ in 0..240 {
-                    if first.read_frame().iter().any(|v| v.abs() > 0.001) {
+                for (a, b) in first.take(240).into_iter().zip(second.take(240)) {
+                    if a.iter().any(|v| v.abs() > 0.001) {
                         leakage += 1;
                     }
-                    if second.read_frame().iter().all(|v| v.abs() > 0.01) {
+                    if b.iter().all(|v| v.abs() > 0.01) {
                         swapped += 1;
                     }
                 }

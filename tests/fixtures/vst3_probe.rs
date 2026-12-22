@@ -4,7 +4,7 @@
 
 use hypewave::{
     engine::{ChannelEdit, Insert, Session},
-    plugins,
+    plugins::{self, Chain, Effect},
 };
 use serde_json::json;
 use std::{path::PathBuf, thread, time::Duration};
@@ -489,6 +489,45 @@ fn check_mixer_pacing(path: &str) {
     println!("Live replacement kept half gain on failure and restored it after bypass.");
 }
 
+// Six real helpers in a row have to finish within the one block of delay they
+// share. When one of them dies, the other five keep processing.
+fn check_shared_delay(path: &str) {
+    let effects = (0..6).map(|_| Effect::open(path).unwrap()).collect();
+    let mut chain = Chain::new(effects).unwrap();
+    let mut play = |value: f32| {
+        let mut block = [[value; 2]; 240];
+        chain.process(&mut block);
+        thread::sleep(Duration::from_millis(5));
+        assert!(block.iter().all(|frame| *frame == block[0]));
+        block[0][0]
+    };
+    // Stay below the values that trigger the fixture's faults.
+    let level = |n: i32| n as f32 / 256.;
+    let mut wet = 0;
+    for n in 0..100 {
+        wet += usize::from(play(level(n)) == level(n - 1) / 64.);
+    }
+    assert!(wet >= 90, "only {wet} of 100 blocks came back in time");
+    // Halved five times, this makes the last effect exit. An earlier one
+    // would pass the same block on, and take the rest with it.
+    play(0.875 * 32.);
+    for _ in 0..10 {
+        play(0.5);
+    }
+    let mut kept = 0;
+    for _ in 0..50 {
+        kept += usize::from(play(0.5) == 0.5 / 32.);
+    }
+    assert!(
+        kept >= 40,
+        "only {kept} of 50 blocks used the other effects"
+    );
+    for (i, effect) in chain.effects().iter().enumerate() {
+        assert_eq!(effect.failure().is_some(), i == 5, "effect {i}");
+    }
+    println!("Six helpers shared one block of delay in {wet}/100 blocks. Five of them carried on in {kept}/50 blocks after the last one exited.");
+}
+
 fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--hypewave-vst3"))
         && std::env::var_os("HYPEWAVE_FIXTURE_EDITOR").is_some()
@@ -584,7 +623,9 @@ fn main() {
             check_chain(&chain, slot);
         }
     }
-    let mut fx = plugins::Effect::open(&path).unwrap();
+    let solo = |effect: Result<Effect, String>| Chain::new(vec![effect.unwrap()]).unwrap();
+    let failure = |chain: &Chain| chain.effects()[0].failure();
+    let mut fx = solo(Effect::open(&path));
     let mut wet_blocks = 0;
     for i in 0..40 {
         let mut block = [[0.25, -0.5]; 240];
@@ -592,7 +633,7 @@ fn main() {
         if i > 0 && block.iter().all(|s| *s == [0.125, -0.25]) {
             wet_blocks += 1;
         }
-        assert_eq!(fx.failure(), None);
+        assert_eq!(failure(&fx), None);
         thread::sleep(Duration::from_millis(5));
     }
     assert!(wet_blocks >= 30, "only {wet_blocks} wet blocks");
@@ -601,25 +642,28 @@ fn main() {
         thread::sleep(Duration::from_millis(5));
         fx.process(&mut [[0.25, -0.5]; 240]);
     }
-    assert!(fx.failure().is_some());
+    assert!(failure(&fx).is_some());
     let mut dry = [[0.75, 0.0]; 240];
     fx.process(&mut dry);
     assert_eq!(dry, [[0.25, -0.5]; 240]);
     println!("VST3 passed {wet_blocks}/39 wet blocks and survived helper exit with dry bypass.");
     drop(fx);
+    check_shared_delay(&path);
     for (trigger, reason) in [(0.625, "stopped responding"), (-0.875, "invalid audio")] {
-        let mut broken = plugins::Effect::open(&path).unwrap();
+        let mut broken = solo(Effect::open(&path));
         let start = std::time::Instant::now();
         broken.process(&mut [[trigger, 0.25]; 240]);
-        for _ in 0..30 {
+        // An effect has a second to respond.
+        for _ in 0..250 {
             thread::sleep(Duration::from_millis(5));
             let mut block = [[0.125, -0.5]; 240];
             broken.process(&mut block);
             assert!(block.as_flattened().iter().all(|x| x.is_finite()));
+            if failure(&broken).is_some() {
+                break;
+            }
         }
-        let failure = broken
-            .failure()
-            .expect("the plugin failure should be reported");
+        let failure = failure(&broken).expect("the plugin failure should be reported");
         assert!(
             failure.contains("HalfGain") && failure.contains(reason),
             "{failure}"
@@ -633,8 +677,7 @@ fn main() {
         );
         println!("Recovered from {reason} with time-aligned dry audio.");
     }
-    let mut restored =
-        plugins::Effect::restore(&path, Some(0.25f64.to_le_bytes().to_vec())).unwrap();
+    let mut restored = solo(Effect::restore(&path, Some(0.25f64.to_le_bytes().to_vec())));
     let mut changed = 0;
     for _ in 0..40 {
         let mut block = [[0.25, -0.5]; 240];
@@ -642,7 +685,7 @@ fn main() {
         if block.iter().all(|s| *s == [0.0625, -0.125]) {
             changed += 1;
         }
-        assert_eq!(restored.failure(), None);
+        assert_eq!(failure(&restored), None);
         thread::sleep(Duration::from_millis(5));
     }
     assert!(
@@ -653,7 +696,7 @@ fn main() {
     drop(restored);
     let info = plugins::parameters(&path).unwrap();
     let id = info[0]["id"].as_u64().unwrap() as u32;
-    let mut fx = plugins::Effect::configured(&path, None, &[(id, 0.75)].into()).unwrap();
+    let mut fx = solo(Effect::configured(&path, None, &[(id, 0.75)].into()));
     let mut passed = 0;
     for _ in 0..40 {
         let mut block = [[0.25, -0.5]; 240];

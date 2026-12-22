@@ -63,6 +63,7 @@ base64 = "0.21.7"
 wait-timeout = "0.2.1"
 
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "native-tls", "system-proxy"] }
+rubato = { version = "5.1", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 self-replace = "1.5"
@@ -100,6 +101,11 @@ debug = 0
 # take longer than an audio period, so it never sends the commands that close
 # a stream and the caller waits forever.
 [profile.dev.package.pulseaudio]
+opt-level = 3
+
+# Every block of a converted device goes through this filter. Unoptimized, it
+# takes more than three times as long.
+[profile.dev.package.rubato]
 opt-level = 3
 
 [profile.release]

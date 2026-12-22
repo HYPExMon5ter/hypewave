@@ -7,11 +7,11 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         mpsc, Arc, Mutex, OnceLock,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use vst3_host::{discovery, process_isolation::ProtocolChannel, AudioBuffers, Plugin, Vst3Host};
 
@@ -23,11 +23,17 @@ pub use legacy::{parameter_editor_only, set_vst2_directory};
 
 const WORKER: &str = "--hypewave-vst3";
 const FRAMES: usize = 240;
-const MAX_MISSES: u8 = 12;
+const BLOCK_US: u64 = 5_000;
+/// Blocks replaced in a row before an effect counts as hung. A busy computer
+/// can hold one up for a moment, so allow it a second.
+const MAX_MISSES: u8 = 200;
+/// Ten minutes of blocks. Lateness that repeats within this time gets a
+/// longer delay, and a delay nobody needed for this long is taken back.
+const SETTLED: u64 = 10 * 60 * 200;
 const MAX_STATE: usize = 512 * 1024;
 type Block = [[f32; 2]; FRAMES];
+const SILENCE: Block = [[0.; 2]; FRAMES];
 type Packet = (u64, Block);
-type Failure = Arc<OnceLock<&'static str>>;
 
 /// Enumerate names only. Loading or probing installed plugins at startup can
 /// trigger license dialogs, crashes and unintended code execution.
@@ -305,13 +311,14 @@ fn worker(
     let mut reply = None;
     let mut block = [[0.0; 2]; FRAMES];
     let mut wire = [0u8; WIRE];
+    // An editor session pumps native UI on this thread. Keep audio priority
+    // for block processing only. Get it before audio depends on this effect,
+    // because a busy CPU can keep a normal thread waiting for a second.
+    let mut realtime = Some(crate::realtime::Realtime::enter());
     output
         .write_all(b"READY\n")
         .and_then(|_| output.flush())
         .map_err(|e| e.to_string())?;
-    // An editor session pumps native UI on this thread. Keep audio priority
-    // for block processing only.
-    let mut realtime = Some(crate::realtime::Realtime::enter());
     while input.read_exact(&mut wire).is_ok() {
         let open = editor::take_request(&mut wire);
         decode(&wire, &mut block).map_err(|e| e.to_string())?;
@@ -356,6 +363,7 @@ fn render(
 // transparent, and dry fallback on a late reply is not a plugin response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+#[repr(u8)]
 pub enum Activity {
     Waiting,
     Unchanged,
@@ -401,42 +409,165 @@ impl SignalCheck {
     }
 }
 
-// Never wait for a plugin on the mixing thread. Each effect has at most
-// two pending blocks. Late packets are discarded by sequence number.
+/// Blocks on their way through a chain, as the mixer sees them. It never
+/// waits. A result that isn't back in time is replaced by the same block
+/// without effects, and discarded by sequence number when it does arrive.
 struct Pipeline {
     send: Producer<Packet>,
     recv: Consumer<Packet>,
-    dry: Block,
+    /// Recent input by sequence number, one slot per block of delay allowed.
+    dry: Vec<Block>,
     seq: u64,
+    /// Blocks between audio entering the chain and leaving it.
+    delay: u64,
+    /// Blocks replaced in a row.
     misses: u8,
-    failure: Failure,
-    signal: SignalCheck,
+    /// When a result last came back too late.
+    late: Option<u64>,
+    /// Blocks in a row that were back with time to spare for a shorter delay.
+    spare: u64,
 }
 
 impl Pipeline {
-    fn render(&mut self, block: &mut Block) {
-        let mut out = self.dry;
-        self.dry = *block;
-        self.signal.advance();
-        if self.failure.get().is_none() {
-            let mut missed = self.seq != 0;
-            while let Ok((seq, wet)) = self.recv.pop() {
-                if seq.wrapping_add(1) == self.seq {
-                    self.signal.observe(&out, &wet);
-                    out = wet;
-                    missed = false;
-                }
+    fn new(send: Producer<Packet>, recv: Consumer<Packet>, max_delay: usize) -> Self {
+        Self {
+            send,
+            recv,
+            dry: vec![SILENCE; max_delay],
+            seq: 0,
+            delay: 1,
+            misses: 0,
+            late: None,
+            spare: 0,
+        }
+    }
+
+    /// Returns the sequence number of a block that had to be replaced.
+    fn render(&mut self, block: &mut Block) -> Option<u64> {
+        let due = self.seq.checked_sub(self.delay);
+        let slots = self.dry.len() as u64;
+        let mut out = due.map_or(SILENCE, |due| self.dry[(due % slots) as usize]);
+        self.dry[(self.seq % slots) as usize] = *block;
+        // A full queue means the chain is stuck, and this block is lost too.
+        let _ = self.send.push((self.seq, *block));
+        *block = SILENCE;
+        self.seq += 1;
+        let due = due?;
+
+        let (mut missed, mut late) = (true, false);
+        while let Ok((seq, wet)) = self.recv.peek() {
+            if *seq > due {
+                break;
             }
-            let full = self.send.push((self.seq, *block)).is_err();
-            self.misses = if missed || full { self.misses + 1 } else { 0 };
-            if self.misses >= MAX_MISSES {
-                let _ = self
-                    .failure
-                    .set("Effect stopped responding. Using dry audio.");
+            if *seq == due {
+                out = *wet;
+                missed = false;
+            } else {
+                late = true;
             }
-            self.seq = self.seq.wrapping_add(1);
+            let _ = self.recv.pop();
+        }
+        if late {
+            self.lengthen();
+        }
+        self.misses = if missed {
+            self.misses.saturating_add(1)
+        } else {
+            0
+        };
+        let early = !missed && !self.recv.is_empty();
+        self.spare = if early { self.spare + 1 } else { 0 };
+        if self.delay > 1 && self.spare > SETTLED {
+            self.shorten(&mut out);
         }
         *block = out;
+        missed.then_some(due)
+    }
+
+    /// One late result can be a passing hiccup. When it happens again soon,
+    /// give the chain another block of time.
+    fn lengthen(&mut self) {
+        if self.delay as usize == self.dry.len() {
+            return;
+        }
+        if self.late.is_some_and(|last| self.seq - last < SETTLED) {
+            self.late = None;
+            self.delay += 1;
+            self.misses = 0;
+        } else {
+            self.late = Some(self.seq);
+        }
+    }
+
+    /// Skip ahead by one block, faded and in a quiet moment, so that nobody
+    /// hears it.
+    fn shorten(&mut self, out: &mut Block) {
+        if out.as_flattened().iter().any(|s| s.abs() > 0.01) {
+            return;
+        }
+        if let Ok((_, next)) = self.recv.pop() {
+            for (i, (from, to)) in out.iter_mut().zip(next).enumerate() {
+                let mix = (i + 1) as f32 / FRAMES as f32;
+                *from = std::array::from_fn(|c| from[c] + (to[c] - from[c]) * mix);
+            }
+            self.delay -= 1;
+            self.spare = 0;
+        }
+    }
+}
+
+/// What an effect's thread shares with the mixer.
+#[derive(Default)]
+struct Shared {
+    stop: AtomicBool,
+    failure: OnceLock<&'static str>,
+    activity: AtomicU8,
+    /// One past the last block handed on.
+    passed: AtomicU64,
+}
+
+/// An effect's place in its chain.
+struct Link {
+    requests: Consumer<Packet>,
+    results: Producer<Packet>,
+    next: Option<thread::Thread>,
+}
+
+/// Run one effect's blocks and hand them straight to the next effect. Once
+/// the effect fails, keep passing audio through for the rest of the chain.
+fn relay(
+    mut link: Link,
+    shared: &Shared,
+    exchange: impl FnMut(&Block) -> Result<Block, &'static str>,
+) {
+    let mut exchange = Some(exchange);
+    let mut signal = SignalCheck::default();
+    while !shared.stop.load(Ordering::Acquire) {
+        let Ok((seq, mut block)) = link.requests.pop() else {
+            thread::park();
+            continue;
+        };
+        match exchange.as_mut().map(|exchange| exchange(&block)) {
+            Some(Ok(wet)) => {
+                signal.advance();
+                signal.observe(&block, &wet);
+                shared
+                    .activity
+                    .store(signal.activity() as u8, Ordering::Relaxed);
+                block = wet;
+            }
+            Some(Err(reason)) => {
+                let _ = shared.failure.set(reason);
+                // Close the helper's pipes and any open editor session.
+                exchange = None;
+            }
+            None => {}
+        }
+        let _ = link.results.push((seq, block));
+        shared.passed.store(seq + 1, Ordering::Release);
+        if let Some(next) = &link.next {
+            next.unpark();
+        }
     }
 }
 
@@ -527,20 +658,19 @@ pub fn editor_parameters(
     }
     Ok(data)
 }
+
+/// One loaded effect in its own helper process. Join effects into a `Chain`
+/// to run audio through them.
 pub struct Effect {
     name: String,
-    pipeline: Pipeline,
     editor: EditorPort,
+    shared: Arc<Shared>,
+    link: mpsc::Sender<Link>,
     transport: thread::Thread,
-    stop: Arc<AtomicBool>,
     process: Option<Reap>,
 }
 
 impl Effect {
-    pub(crate) fn editor_port(&self) -> EditorPort {
-        self.editor.clone()
-    }
-
     /// Load on a control thread. Only accept paths selected from discover().
     pub fn open(path: &str) -> Result<Self, String> {
         Self::restore(path, None)
@@ -589,19 +719,16 @@ impl Effect {
         );
         let mut input = process.0.stdin.take().unwrap();
         let mut output = process.0.stdout.take().unwrap();
-        let (send, mut requests) = RingBuffer::<Packet>::new(2);
-        // Both queued requests and the one being processed can finish before
-        // the mixer reads again. Keep room for all three.
-        let (mut results, recv) = RingBuffer::<Packet>::new(3);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::clone(&stop);
-        let failure = Failure::default();
-        let failed = Arc::clone(&failure);
+        let shared = Arc::new(Shared::default());
+        let (link, linked) = mpsc::channel();
         let (ready, loaded) = mpsc::sync_channel(1);
         let (editor, mut commands) = editor::pair();
+        let worker = Arc::clone(&shared);
         let transport = thread::Builder::new()
             .name("vst3-pipe".into())
             .spawn(move || {
+                // Like the helper, get this before the effect counts as ready.
+                let _realtime = crate::realtime::Realtime::enter();
                 if let Some(bytes) = preset {
                     if send_preset(&mut input, &bytes).is_err() {
                         let _ = ready.send(Err(io::Error::other("Could not send effect settings")));
@@ -613,99 +740,66 @@ impl Effect {
                 if ready.send(status).is_err() || !ok {
                     return;
                 }
+                // An effect dropped before it joins a chain ends here.
+                let Ok(link) = linked.recv() else {
+                    return;
+                };
                 let mut wire = [0u8; WIRE];
-                let _realtime = crate::realtime::Realtime::enter();
-                while !stopping.load(Ordering::Acquire) {
-                    let Ok((seq, mut block)) = requests.pop() else {
-                        thread::park();
-                        continue;
-                    };
-                    encode(&block, &mut wire);
+                relay(link, &worker, move |dry| {
+                    encode(dry, &mut wire);
                     commands.request(&mut wire);
                     if input.write_all(&wire).is_err() || output.read_exact(&mut wire).is_err() {
-                        let _ = failed.set("Plugin worker closed unexpectedly. Using dry audio.");
-                        return;
+                        return Err("Plugin worker closed unexpectedly. Using dry audio.");
                     }
                     if commands.receive(&mut wire, &mut output).is_err() || &wire[..4] != b"HFX3" {
-                        let _ =
-                            failed.set("Invalid response from the plugin worker. Using dry audio.");
-                        return;
+                        return Err("Invalid response from the plugin worker. Using dry audio.");
                     }
-                    if decode(&wire, &mut block).is_err() {
-                        let _ = failed.set("Effect returned invalid audio. Using dry audio.");
-                        return;
-                    }
-                    let _ = results.push((seq, block));
-                }
+                    let mut wet = SILENCE;
+                    decode(&wire, &mut wet)
+                        .map_err(|_| "Effect returned invalid audio. Using dry audio.")?;
+                    Ok(wet)
+                });
             })?;
         loaded
             .recv_timeout(Duration::from_secs(8))
             .map_err(io::Error::other)??;
-        reaper().inspect_err(|_| {
-            // If the OS cannot start a reaper, do not leak an idle pipe thread.
-            stop.store(true, Ordering::Release);
-            transport.thread().unpark();
-        })?;
+        // Without a reaper, returning drops the link and ends the thread.
+        reaper()?;
         Ok(Self {
             name: name.to_owned(),
             editor,
-            pipeline: Pipeline {
-                send,
-                recv,
-                dry: [[0.0; 2]; FRAMES],
-                seq: 0,
-                misses: 0,
-                failure,
-                signal: SignalCheck::default(),
-            },
+            shared,
+            link,
             transport: transport.thread().clone(),
             process: Some(process),
-            stop,
         })
     }
 
-    /// One 5 ms block of latency, including during automatic dry bypass.
-    pub fn process(&mut self, block: &mut [[f32; 2]]) {
-        if let Ok(block) = block.try_into() {
-            self.pipeline.render(block);
-        } else {
-            let _ = self
-                .pipeline
-                .failure
-                .set("Unexpected block length. Using dry audio.");
+    pub fn activity(&self) -> Activity {
+        if self.shared.failure.get().is_some() {
+            return Activity::Bypassed;
         }
-        if self.pipeline.failure.get().is_some() {
-            self.close();
-        } else {
-            self.transport.unpark();
-        }
+        let activity = self.shared.activity.load(Ordering::Relaxed);
+        [Activity::Unchanged, Activity::Changed]
+            .into_iter()
+            .find(|a| *a as u8 == activity)
+            .unwrap_or(Activity::Waiting)
     }
 
-    pub fn activity(&self) -> Activity {
-        if self.pipeline.failure.get().is_some() {
-            Activity::Bypassed
-        } else {
-            self.pipeline.signal.activity()
-        }
-    }
     pub fn failure(&self) -> Option<String> {
-        self.pipeline
+        self.shared
             .failure
             .get()
             .map(|message| format!("{} · {}", self.name, message))
     }
 
-    fn close(&mut self) {
-        if let Some(process) = self.process.take() {
-            self.stop.store(true, Ordering::Release);
-            self.transport.unpark();
-            // Killing a hung child and reaping its OS handle must not block
-            // audio. The reaper is running for as long as any effect exists.
-            if let Some(reaper) = REAPER.get() {
-                CLOSING.fetch_add(1, Ordering::AcqRel);
-                if reaper.send(process).is_err() {
-                    CLOSING.fetch_sub(1, Ordering::AcqRel);
-                }
+    /// Killing a hung child and reaping its OS handle must not block audio.
+    /// The reaper is running for as long as any effect exists.
+    fn end_helper(&mut self) {
+        if let (Some(process), Some(reaper)) = (self.process.take(), REAPER.get()) {
+            CLOSING.fetch_add(1, Ordering::AcqRel);
+            if reaper.send(process).is_err() {
+                CLOSING.fetch_sub(1, Ordering::AcqRel);
             }
         }
     }
@@ -713,7 +807,100 @@ impl Effect {
 
 impl Drop for Effect {
     fn drop(&mut self) {
-        self.close();
+        self.shared.stop.store(true, Ordering::Release);
+        self.transport.unpark();
+        self.end_helper();
+    }
+}
+
+/// A channel's effects in order. Each one runs in its own process, and hands
+/// its audio straight to the next. So a whole chain adds a single 5 ms block
+/// of latency, and more only while its effects can't keep up with that.
+pub struct Chain {
+    effects: Vec<Effect>,
+    pipeline: Pipeline,
+}
+
+impl Chain {
+    /// Returns nothing without effects, because audio then needs no detour.
+    /// Blocks until the effects are ready to keep up with the mixer.
+    pub fn new(effects: Vec<Effect>) -> Option<Self> {
+        if effects.is_empty() {
+            return None;
+        }
+        // At worst every effect uses a full block of time. Allow a single
+        // effect a second one, so that it can ride out slow moments too.
+        let max_delay = effects.len().max(2);
+        let room = max_delay + 2;
+        let (send, mut requests) = RingBuffer::new(room);
+        for (i, effect) in effects.iter().enumerate() {
+            let (results, following) = RingBuffer::new(room);
+            let _ = effect.link.send(Link {
+                requests: std::mem::replace(&mut requests, following),
+                results,
+                next: effects.get(i + 1).map(|e| e.transport.clone()),
+            });
+        }
+        let mut chain = Self {
+            effects,
+            pipeline: Pipeline::new(send, requests, max_delay),
+        };
+        chain.warm_up();
+        Some(chain)
+    }
+
+    /// The first blocks through a plugin can take far longer than the rest.
+    /// Get them over with before audio depends on the chain, and learn how
+    /// much time it needs. The mixer deals with an effect that hangs here.
+    fn warm_up(&mut self) {
+        // Stand in for the mixer, so that a busy CPU doesn't distort the times.
+        let _realtime = crate::realtime::Realtime::enter();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut fastest = Duration::MAX;
+        for _ in 0..10 {
+            let sent = Instant::now();
+            self.process(&mut SILENCE.clone());
+            while self.pipeline.recv.is_empty() {
+                if Instant::now() > deadline {
+                    return;
+                }
+                thread::sleep(Duration::from_micros(200));
+            }
+            fastest = fastest.min(sent.elapsed());
+        }
+        let blocks = fastest.as_micros() as u64 / BLOCK_US;
+        self.pipeline.delay = (blocks + 1).min(self.pipeline.dry.len() as u64);
+    }
+
+    pub fn effects(&self) -> &[Effect] {
+        &self.effects
+    }
+
+    pub(crate) fn editor_ports(&self) -> Vec<EditorPort> {
+        self.effects.iter().map(|e| e.editor.clone()).collect()
+    }
+
+    pub fn process(&mut self, block: &mut Block) {
+        let missed = self.pipeline.render(block);
+        self.effects[0].transport.unpark();
+        // Whichever effect still has the missing block holds up the rest. If
+        // that one already failed, its helper is just being ended. The others
+        // then need time to catch up before they can be at fault.
+        if let Some(effect) = missed.and_then(|missed| {
+            let holds = |e: &&Effect| e.shared.passed.load(Ordering::Acquire) <= missed;
+            self.effects.iter().find(holds)
+        }) {
+            let failure = &effect.shared.failure;
+            if failure.get().is_some() || self.pipeline.misses >= MAX_MISSES {
+                let _ = failure.set("Effect stopped responding. Using dry audio.");
+                self.pipeline.misses = 0;
+            }
+        }
+        for effect in &mut self.effects {
+            if effect.shared.failure.get().is_some() {
+                effect.end_helper();
+            }
+        }
     }
 }
 
@@ -724,8 +911,8 @@ static CLOSING: AtomicUsize = AtomicUsize::new(0);
 /// Wait for closed helpers to end before the app exits. Otherwise a plugin
 /// that hangs while closing outlives the reaper and keeps running.
 pub fn finish(patience: Duration) {
-    let deadline = std::time::Instant::now() + patience;
-    while CLOSING.load(Ordering::Acquire) > 0 && std::time::Instant::now() < deadline {
+    let deadline = Instant::now() + patience;
+    while CLOSING.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -748,7 +935,7 @@ fn reaper() -> io::Result<&'static mpsc::Sender<Reap>> {
 fn reap(receive: mpsc::Receiver<Reap>) {
     use mpsc::RecvTimeoutError::Disconnected;
     let poll = Duration::from_millis(10);
-    let mut pending: Vec<(Reap, std::time::Instant)> = Vec::new();
+    let mut pending: Vec<(Reap, Instant)> = Vec::new();
     loop {
         let next = if pending.is_empty() {
             receive.recv().map_err(|_| Disconnected)
@@ -756,12 +943,12 @@ fn reap(receive: mpsc::Receiver<Reap>) {
             receive.recv_timeout(poll)
         };
         match next {
-            Ok(process) => pending.push((process, std::time::Instant::now() + poll * 20)),
+            Ok(process) => pending.push((process, Instant::now() + poll * 20)),
             Err(Disconnected) if pending.is_empty() => return,
             Err(Disconnected) => thread::sleep(poll),
             Err(_) => {}
         }
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let before = pending.len();
         pending.retain_mut(|(process, deadline)| match process.0.try_wait() {
             Ok(None) => now < *deadline,
@@ -805,75 +992,224 @@ fn handshake(input: &mut impl Read) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    fn pipeline() -> (Pipeline, Consumer<Packet>, Producer<Packet>) {
-        let (send, input) = RingBuffer::new(2);
-        let (output, recv) = RingBuffer::new(2);
-        (
-            Pipeline {
-                send,
-                recv,
-                dry: [[0.0; 2]; FRAMES],
-                seq: 0,
-                misses: 0,
-                failure: Failure::default(),
-                signal: SignalCheck::default(),
-            },
-            input,
-            output,
-        )
+    fn pipeline(max_delay: usize) -> (Pipeline, Consumer<Packet>, Producer<Packet>) {
+        let (send, sent) = RingBuffer::new(max_delay + 2);
+        let (replies, recv) = RingBuffer::new(max_delay + 2);
+        (Pipeline::new(send, recv, max_delay), sent, replies)
+    }
+
+    fn render(fx: &mut Pipeline, value: f32) -> (f32, Option<u64>) {
+        let mut block = [[value; 2]; FRAMES];
+        let missed = fx.render(&mut block);
+        (block[0][0], missed)
     }
 
     #[test]
-    fn signal_check_distinguishes_matching_samples_from_silence_and_late_replies() {
-        let (mut fx, mut sent, mut replies) = pipeline();
-        let mut tone = [[0.25; 2]; FRAMES];
-        fx.render(&mut tone);
-        assert_eq!(fx.signal.activity(), Activity::Waiting);
-        let first = sent.pop().unwrap();
-        replies.push(first).unwrap();
-        fx.render(&mut [[0.125; 2]; FRAMES]);
-        assert_eq!(fx.signal.activity(), Activity::Unchanged);
-        let (second, _) = sent.pop().unwrap();
-        replies.push((second, [[0.05; 2]; FRAMES])).unwrap();
-        fx.render(&mut [[0.; 2]; FRAMES]);
-        assert_eq!(fx.signal.activity(), Activity::Changed);
-        for _ in 0..152 {
-            replies.push(sent.pop().unwrap()).unwrap();
-            fx.render(&mut [[0.; 2]; FRAMES]);
+    fn signal_check_distinguishes_matching_samples_from_silence() {
+        let mut signal = SignalCheck::default();
+        let tone = [[0.25; 2]; FRAMES];
+        signal.observe(&SILENCE, &SILENCE);
+        assert_eq!(signal.activity(), Activity::Waiting);
+        signal.observe(&tone, &tone);
+        assert_eq!(signal.activity(), Activity::Unchanged);
+        signal.observe(&tone, &[[0.05; 2]; FRAMES]);
+        assert_eq!(signal.activity(), Activity::Changed);
+        for _ in 0..150 {
+            signal.advance();
+            signal.observe(&SILENCE, &SILENCE);
         }
-        assert_eq!(fx.signal.activity(), Activity::Waiting);
-        replies.push((second, [[0.9; 2]; FRAMES])).unwrap();
-        fx.render(&mut [[0.; 2]; FRAMES]);
-        assert_eq!(fx.signal.activity(), Activity::Waiting);
+        assert_eq!(signal.activity(), Activity::Waiting);
     }
+
     #[test]
     fn late_effects_never_replace_a_different_block() {
-        let (mut fx, mut requests, mut replies) = pipeline();
-        let mut block = [[0.1; 2]; FRAMES];
-        fx.render(&mut block);
-        assert_eq!(block[0], [0.0; 2]);
-        let (seq, _) = requests.pop().unwrap();
-        block.fill([0.2; 2]);
-        fx.render(&mut block);
-        assert_eq!(block[0], [0.1; 2]);
-        replies.push((seq, [[0.9; 2]; FRAMES])).unwrap();
-        let (seq, _) = requests.pop().unwrap();
-        replies.push((seq, [[0.4; 2]; FRAMES])).unwrap();
-        block.fill([0.3; 2]);
-        fx.render(&mut block);
-        assert_eq!(block[0], [0.4; 2]);
-        assert!(fx.failure.get().is_none());
+        let (mut fx, mut requests, mut replies) = pipeline(2);
+        assert_eq!(render(&mut fx, 0.1), (0., None));
+        let (first, _) = requests.pop().unwrap();
+        assert_eq!(render(&mut fx, 0.2), (0.1, Some(0)));
+        replies.push((first, [[0.9; 2]; FRAMES])).unwrap();
+        let (second, _) = requests.pop().unwrap();
+        replies.push((second, [[0.4; 2]; FRAMES])).unwrap();
+        assert_eq!(render(&mut fx, 0.3), (0.4, None));
     }
 
     #[test]
     fn wedged_helper_keeps_dry_audio_without_blocking() {
-        let (mut fx, _requests, _replies) = pipeline();
-        for n in 1..=MAX_MISSES + 4 {
-            let mut block = [[n as f32; 2]; FRAMES];
-            fx.render(&mut block);
-            assert_eq!(block[0], [(n - 1) as f32; 2]);
+        let (mut fx, _requests, _replies) = pipeline(4);
+        assert_eq!(render(&mut fx, 0.), (0., None));
+        for n in 1..=20 {
+            let expected = (n - 1) as f32;
+            assert_eq!(render(&mut fx, n as f32), (expected, Some(n - 1)));
         }
-        assert!(fx.failure.get().is_some());
+        assert_eq!((fx.misses, fx.delay), (20, 1));
+    }
+
+    #[test]
+    fn repeated_lateness_adds_a_block_and_a_quiet_moment_takes_it_back() {
+        let (mut fx, mut requests, mut replies) = pipeline(3);
+        let reply = |requests: &mut Consumer<Packet>, replies: &mut Producer<Packet>| {
+            let (seq, block) = requests.pop().unwrap();
+            replies.push((seq, block.map(|f| f.map(|s| -s)))).unwrap();
+        };
+        // Every result needs a little more than one block of time.
+        render(&mut fx, 0.);
+        let mut missed = 0;
+        for n in 1..40 {
+            let (out, miss) = render(&mut fx, n as f32);
+            missed += usize::from(miss.is_some());
+            if n > 3 {
+                assert_eq!((out, miss), (2. - n as f32, None));
+            }
+            reply(&mut requests, &mut replies);
+        }
+        assert_eq!((fx.delay, missed), (2, 3));
+
+        // From here on, results are back within one block.
+        reply(&mut requests, &mut replies);
+        let mut next = |fx: &mut Pipeline, value| {
+            let out = render(fx, value);
+            reply(&mut requests, &mut replies);
+            out
+        };
+        fx.spare = SETTLED;
+        assert_eq!(next(&mut fx, 0.5), (-38., None));
+        assert_eq!(next(&mut fx, 0.004), (-39., None));
+        assert_eq!(next(&mut fx, 0.002), (-0.5, None));
+        assert_eq!(fx.delay, 2, "loud audio must not skip");
+        let mut faded = [[0.001; 2]; FRAMES];
+        assert_eq!(fx.render(&mut faded), None);
+        assert_eq!(fx.delay, 1);
+        assert!(faded.is_sorted_by(|a, b| a[0] <= b[0]));
+        assert_eq!(faded[FRAMES - 1], [-0.002; 2]);
+        assert!(faded[0][0] < -0.0039);
+        reply(&mut requests, &mut replies);
+        assert_eq!(render(&mut fx, 0.), (-0.001, None));
+        assert_eq!(fx.delay, 1);
+    }
+
+    /// An effect on a thread of its own, but without a helper process.
+    fn fake(
+        name: &str,
+        exchange: impl FnMut(&Block) -> Result<Block, &'static str> + Send + 'static,
+    ) -> Effect {
+        let shared = Arc::new(Shared::default());
+        let worker = shared.clone();
+        let (link, linked) = mpsc::channel();
+        let (ready, loaded) = mpsc::channel();
+        let transport = thread::spawn(move || {
+            let _realtime = crate::realtime::Realtime::enter();
+            let _ = ready.send(());
+            if let Ok(link) = linked.recv() {
+                relay(link, &worker, exchange);
+            }
+        });
+        loaded.recv().unwrap();
+        Effect {
+            name: name.into(),
+            editor: editor::pair().0,
+            shared,
+            link,
+            transport: transport.thread().clone(),
+            process: None,
+        }
+    }
+
+    fn half(block: &Block) -> Result<Block, &'static str> {
+        Ok(block.map(|frame| frame.map(|s| s * 0.5)))
+    }
+
+    /// Render a block and give the effects all the time they need for it.
+    fn play(chain: &mut Chain, value: f32) -> f32 {
+        let mut block = [[value; 2]; FRAMES];
+        chain.process(&mut block);
+        wait_for(chain.effects.last().unwrap(), chain.pipeline.seq);
+        assert!(block.iter().all(|frame| *frame == block[0]));
+        block[0][0]
+    }
+
+    fn wait_for(effect: &Effect, blocks: u64) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while effect.shared.passed.load(Ordering::Acquire) < blocks {
+            assert!(Instant::now() < deadline, "{} is stuck", effect.name);
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_whole_chain_delays_audio_by_one_block() {
+        assert!(Chain::new(Vec::new()).is_none());
+        let mut chain = Chain::new((0..6).map(|_| fake("Half", half)).collect()).unwrap();
+        for n in 0..50 {
+            let expected = (n as f32 - 1.).max(0.) / 64.;
+            assert_eq!(play(&mut chain, n as f32), expected);
+        }
+        for effect in chain.effects() {
+            assert_eq!(effect.activity(), Activity::Changed);
+            assert_eq!(effect.failure(), None);
+        }
+    }
+
+    #[test]
+    fn a_failed_effect_leaves_the_rest_of_the_chain_working() {
+        let fails = |block: &Block| {
+            if block[0][0] == 8. {
+                return Err("Broken.");
+            }
+            half(block)
+        };
+        let effects = vec![fake("A", half), fake("B", fails), fake("C", half)];
+        let mut chain = Chain::new(effects).unwrap();
+        for (value, expected) in [(8., 0.), (16., 1.), (24., 4.), (32., 6.), (0., 8.)] {
+            assert_eq!(play(&mut chain, value), expected);
+        }
+        let failures: Vec<_> = chain.effects().iter().map(Effect::failure).collect();
+        assert_eq!(failures, [None, Some("B · Broken.".into()), None]);
+        assert_eq!(chain.effects()[1].activity(), Activity::Bypassed);
+    }
+
+    #[test]
+    fn a_hung_effect_is_bypassed_without_blaming_the_others() {
+        let (hang, hung) = mpsc::channel();
+        let (end, ended) = mpsc::channel::<()>();
+        let hangs = move |block: &Block| {
+            if block[0][0] == 0.5 {
+                let _ = hang.send(());
+                let _ = ended.recv();
+                return Err("Plugin worker closed unexpectedly.");
+            }
+            half(block)
+        };
+        let failures = |chain: &Chain| -> Vec<String> {
+            let effects = chain.effects().iter();
+            effects.filter_map(Effect::failure).collect()
+        };
+        let effects = vec![fake("A", half), fake("B", hangs), fake("C", half)];
+        let mut chain = Chain::new(effects).unwrap();
+        wait_for(&chain.effects[2], chain.pipeline.seq);
+        // Its helper takes a while to end. Audio continues without effects.
+        for n in 1..=MAX_MISSES as usize + 50 {
+            let mut block = [[n as f32; 2]; FRAMES];
+            chain.process(&mut block);
+            assert_eq!(block[0][0], (n - 1) as f32);
+            wait_for(&chain.effects[0], chain.pipeline.seq);
+            if n == 1 {
+                hung.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            assert_eq!(failures(&chain).len(), usize::from(n > MAX_MISSES as usize));
+        }
+        // It still passes on the block it held and those that queued up behind.
+        // That is one more than fits in the next queue at once.
+        let held = chain.effects[1].shared.passed.load(Ordering::Acquire);
+        let queued = chain.pipeline.send.buffer().capacity() as u64;
+        end.send(()).unwrap();
+        wait_for(&chain.effects[1], held + queued + 1);
+        wait_for(&chain.effects[2], held + queued);
+        for _ in 0..20 {
+            play(&mut chain, 1.);
+        }
+        assert_eq!(play(&mut chain, 1.), 0.25);
+        let expected = ["B · Effect stopped responding. Using dry audio."];
+        assert_eq!(failures(&chain), expected);
     }
 
     #[test]

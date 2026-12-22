@@ -295,12 +295,10 @@ fn adaptive_reader_handles_independent_network_clocks_and_bursts() {
                         phase -= 1_000_000;
                     }
                 }
-                reader.begin(FRAMES);
-                for _ in 0..FRAMES {
-                    let value = reader.read_frame();
-                    if tick > 16 {
-                        assert_eq!(value, [0.25, -0.375], "{buffer:?} at {speed}, block {tick}");
-                    }
+                let block = reader.take(FRAMES);
+                if tick > 16 {
+                    let expected = [[0.25, -0.375]; FRAMES];
+                    assert_eq!(block, expected, "{buffer:?} at {speed}, block {tick}");
                 }
             }
             assert_eq!(health.lost.load(Ordering::Relaxed), 0);

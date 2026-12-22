@@ -343,9 +343,7 @@ mod tests {
         ports.write(&mix);
         ports.write(&mix);
         // Four queued blocks center the drift compensator for a 10 ms callback.
-        phones.begin(FRAMES * 2);
-        stream.begin(FRAMES * 2);
-        let adjusted: Vec<_> = (0..FRAMES * 4 - 2).map(|_| phones.read_frame()).collect();
+        let adjusted = [phones.take(FRAMES * 2), phones.take(FRAMES * 2)].concat();
         assert!(adjusted[0][0] > 0.79 && adjusted[0][0] < 0.8);
         assert!(adjusted[FRAMES..FRAMES * 2]
             .iter()
@@ -353,7 +351,9 @@ mod tests {
         assert!(adjusted[FRAMES * 3..]
             .iter()
             .all(|frame| *frame == [0., 0.]));
-        assert!((0..adjusted.len()).all(|_| stream.read_frame() == [0.8, -0.4]));
+        for _ in 0..2 {
+            assert_eq!(stream.take(FRAMES * 2), [[0.8, -0.4]; FRAMES * 2]);
+        }
     }
     #[test]
     fn a_live_change_is_confirmed_only_at_the_boundary_and_keeps_other_outputs() {
@@ -389,9 +389,8 @@ mod tests {
             ports.write(&[[[0.6; 2]; FRAMES], [[0.2; 2]; FRAMES]]);
         }
         for (i, rx) in receivers.iter_mut().enumerate() {
-            rx.begin(FRAMES);
             let expected = if i == 2 { [0.; 2] } else { [0.2; 2] };
-            assert!((0..FRAMES).all(|_| rx.read_frame() == expected));
+            assert_eq!(rx.take(FRAMES), [expected; FRAMES]);
         }
         drop(ports);
         assert!(control.set(vec![vec![], vec![]]).is_err());

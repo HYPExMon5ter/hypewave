@@ -1,7 +1,7 @@
 //! Precompute frame offsets on the control thread. Rendering only visits playing pads.
 use super::{Frame, Session};
 use crate::board::{Bank, Clip, PadSettings, PlaybackMode};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 impl Clip {
     /// Render a single audition pass without sending a trigger into any mix.
@@ -24,8 +24,29 @@ impl Clip {
     }
 }
 
+/// Sounds that were handed to the mixer. Holding on to each one until nobody
+/// else does keeps the audio thread from being the one that frees it.
+#[derive(Default)]
+pub(super) struct Sounds(Mutex<Vec<Arc<[Frame]>>>);
+
+impl Sounds {
+    fn keep(&self, sound: &Arc<[Frame]>) {
+        let mut kept = self.0.lock().unwrap();
+        if !kept.iter().any(|s| Arc::ptr_eq(s, sound)) {
+            kept.push(sound.clone());
+        }
+    }
+    pub(super) fn release(&self) {
+        let mut kept = self.0.lock().unwrap();
+        kept.retain(|sound| Arc::strong_count(sound) > 1);
+    }
+}
+
 impl Session {
     pub(super) fn send_pad(&self, cmd: PadCommand) -> Result<(), String> {
+        if let PadCommand::Trigger(voice, _) = &cmd {
+            self.sounds.keep(&voice.data);
+        }
         self.play
             .try_send(cmd)
             .map_err(|_| "Soundboard busy or stopped.".into())
@@ -75,31 +96,37 @@ pub(super) enum PadCommand {
     StopAll,
 }
 impl PadCommand {
+    /// Voices fade out while the next block plays, so that no stop clicks.
     pub(super) fn apply(self, voices: &mut Vec<Voice>) {
+        let playing = voices.iter_mut().filter(|v| !v.stopping);
         match self {
-            Self::StopAll => voices.clear(),
-            Self::Stop(id) => voices.retain(|v| v.id != id),
-            Self::Remove(ids, count) => voices.retain(|v| !ids[..count].contains(&v.id)),
-            Self::Volume(master) => {
-                for v in voices {
-                    v.gain = v.volume * master;
-                }
-            }
+            Self::StopAll => playing.for_each(Voice::stop),
+            Self::Stop(id) => playing.filter(|v| v.id == id).for_each(Voice::stop),
+            Self::Remove(ids, count) => playing
+                .filter(|v| ids[..count].contains(&v.id))
+                .for_each(Voice::stop),
+            Self::Volume(master) => playing.for_each(|v| v.target = v.volume * master),
             Self::Trigger(next, overlap) => {
-                let toggle = matches!(next.mode, PlaybackMode::PlayStop | PlaybackMode::Loop)
-                    && voices.iter().any(|v| v.id == next.id);
-                if !overlap {
-                    voices.clear();
-                } else if next.mode != PlaybackMode::Multi {
-                    voices.retain(|v| v.id != next.id);
+                let (mut count, mut toggle) = (0, false);
+                for voice in playing {
+                    let same = voice.id == next.id;
+                    toggle |=
+                        same && matches!(next.mode, PlaybackMode::PlayStop | PlaybackMode::Loop);
+                    if !overlap || same && next.mode != PlaybackMode::Multi {
+                        voice.stop();
+                    } else {
+                        count += 1;
+                    }
                 }
-                if !toggle && voices.len() < 16 {
+                if !toggle && count < MAX_VOICES && voices.len() < voices.capacity() {
                     voices.push(next);
                 }
             }
         }
     }
 }
+
+pub(super) const MAX_VOICES: usize = 16;
 
 pub(super) struct Voice {
     pub(super) id: u32,
@@ -112,6 +139,9 @@ pub(super) struct Voice {
     mode: PlaybackMode,
     volume: f32,
     gain: f32,
+    /// The gain to reach by the end of the next block.
+    target: f32,
+    stopping: bool,
 }
 impl Voice {
     pub(super) fn new(
@@ -138,15 +168,23 @@ impl Voice {
             mode: s.mode,
             volume: s.volume,
             gain: s.volume * master,
+            target: s.volume * master,
+            stopping: false,
             data,
         })
     }
     pub(super) fn progress(&self) -> f32 {
         (self.next - self.start) as f32 / (self.end - self.start) as f32
     }
+    fn stop(&mut self) {
+        self.target = 0.;
+        self.stopping = true;
+    }
+    /// Returns whether there is more to play.
     pub(super) fn render(&mut self, output: &mut [Frame]) -> bool {
-        for dst in output {
-            let mut gain = self.gain;
+        let step = (self.target - self.gain) / output.len() as f32;
+        for (i, dst) in output.iter_mut().enumerate() {
+            let mut gain = self.gain + step * (i + 1) as f32;
             if self.next - self.start < self.fade_in {
                 gain *= (self.next - self.start) as f32 / self.fade_in as f32;
             }
@@ -164,7 +202,8 @@ impl Voice {
                 self.next = self.start;
             }
         }
-        true
+        self.gain = self.target;
+        !self.stopping
     }
 }
 
@@ -234,37 +273,69 @@ mod tests {
         v.mode = PlaybackMode::PlayStop;
         assert!(!v.render(&mut [[0.; 2]; 3]));
     }
+    fn play(voices: &mut Vec<Voice>) -> [Frame; 4] {
+        let mut output = [[0.; 2]; 4];
+        voices.retain_mut(|v| v.render(&mut output));
+        output
+    }
     #[test]
     fn playback_modes_overlap_stop_and_mute() {
         use PlaybackMode::*;
-        let mut voices = vec![];
+        let mut voices = Vec::with_capacity(2 * MAX_VOICES);
         for mode in [PlayStop, Loop] {
             trigger(1, mode, true).apply(&mut voices);
             trigger(1, mode, true).apply(&mut voices);
+            play(&mut voices);
             assert!(voices.is_empty());
         }
         trigger(1, Restart, true).apply(&mut voices);
-        voices[0].render(&mut [[0.; 2]; 1]);
+        play(&mut voices);
         trigger(1, Restart, true).apply(&mut voices);
+        assert_eq!(voices.len(), 2);
+        play(&mut voices);
         assert_eq!(voices.len(), 1);
-        assert_eq!(voices[0].progress(), 0.);
+        assert_eq!(voices[0].progress(), 0.5);
+        voices.clear();
         for _ in 0..20 {
             trigger(2, Multi, true).apply(&mut voices);
         }
-        assert_eq!(voices.len(), 16);
-        PadCommand::Stop(2).apply(&mut voices);
-        assert_eq!(voices.len(), 1);
+        assert_eq!(voices.len(), MAX_VOICES);
         trigger(3, Loop, false).apply(&mut voices);
+        assert_eq!(voices.len(), MAX_VOICES + 1);
+        play(&mut voices);
         assert_eq!(voices.len(), 1);
         assert_eq!(voices[0].id, 3);
+    }
+    #[test]
+    fn stops_and_volume_changes_fade_over_one_block() {
+        let mut voices = Vec::with_capacity(2 * MAX_VOICES);
+        trigger(1, PlaybackMode::Loop, true).apply(&mut voices);
+        assert_eq!(play(&mut voices), [[1., -1.]; 4]);
         PadCommand::Volume(0.).apply(&mut voices);
-        let mut silent = [[0., 0.]; 4];
-        voices[0].render(&mut silent);
-        assert_eq!(silent, [[0.; 2]; 4]);
-        PadCommand::Volume(0.5).apply(&mut voices);
-        voices[0].render(&mut silent);
-        assert_eq!(silent, [[0.5, -0.5]; 4]);
-        PadCommand::StopAll.apply(&mut voices);
+        assert_eq!(play(&mut voices).map(|f| f[0]), [0.75, 0.5, 0.25, 0.]);
+        assert_eq!(play(&mut voices), [[0.; 2]; 4]);
+        PadCommand::Volume(1.).apply(&mut voices);
+        assert_eq!(play(&mut voices).map(|f| f[1]), [-0.25, -0.5, -0.75, -1.]);
+        PadCommand::Stop(2).apply(&mut voices);
+        assert_eq!(play(&mut voices), [[1., -1.]; 4]);
+        PadCommand::Stop(1).apply(&mut voices);
+        // A volume change on its way out must not bring it back.
+        PadCommand::Volume(1.).apply(&mut voices);
+        assert_eq!(play(&mut voices).map(|f| f[0]), [0.75, 0.5, 0.25, 0.]);
         assert!(voices.is_empty());
+    }
+    #[test]
+    fn a_sound_is_kept_until_the_mixer_lets_go_of_it() {
+        let sounds = Sounds::default();
+        let sound: Arc<[Frame]> = vec![[0.; 2]; 8].into();
+        let playing = sound.clone();
+        sounds.keep(&sound);
+        sounds.keep(&sound);
+        drop(sound);
+        sounds.release();
+        assert_eq!(Arc::strong_count(&playing), 2);
+        drop(playing);
+        sounds.release();
+        assert!(sounds.0.lock().unwrap().is_empty());
     }
 }

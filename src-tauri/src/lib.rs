@@ -10,6 +10,7 @@ pub mod library;
 pub mod peers;
 pub mod plugins;
 mod realtime;
+mod resample;
 pub mod virtuals;
 pub mod wave;
 

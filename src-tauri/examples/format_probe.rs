@@ -1,11 +1,11 @@
 //! Offline smoke check for the separate VST2 and Audio Unit workers.
 //! Select a generated fixture or an explicit installed effect by name.
 //! No device, mixer workspace or application settings are used.
-use hypewave::plugins::{self, Effect, Overrides};
+use hypewave::plugins::{self, Chain, Effect, Overrides};
 use std::{path::Path, thread::sleep, time::Duration};
 
 fn render(path: &str, parameters: &Overrides, expected: Option<f32>) -> f32 {
-    let mut effect = Effect::configured(path, None, parameters).unwrap();
+    let mut chain = Chain::new(vec![Effect::configured(path, None, parameters).unwrap()]).unwrap();
     let mut measured = Vec::new();
     for i in 0..80 {
         // Exactly 30 cycles per block. Both channels are nonzero and distinct.
@@ -14,8 +14,8 @@ fn render(path: &str, parameters: &Overrides, expected: Option<f32>) -> f32 {
             [0.25 * x, -0.5 * x]
         });
         let signal = block;
-        effect.process(&mut block);
-        assert_eq!(effect.failure(), None);
+        chain.process(&mut block);
+        assert_eq!(chain.effects()[0].failure(), None);
         assert!(block.iter().flatten().all(|s| s.is_finite()));
         if i >= 10 {
             if let Some(gain) = expected {

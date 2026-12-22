@@ -1,4 +1,5 @@
 use super::CableStatus;
+use crate::realtime::raise_callback_thread;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -126,8 +127,11 @@ impl Loopback {
     }
 }
 
+// Each direction runs on its own thread of the USB server. Raise both, or a
+// busy CPU delays the transfers and the cable drops out.
 impl Uac2Streams for Loopback {
     fn playback(&self, frame: u64, samples: &[i32]) {
+        raise_callback_thread();
         for (offset, stereo) in samples.as_chunks::<2>().0.iter().enumerate() {
             let (slot, tag) = self.slot(frame + offset as u64);
             for (sample, value) in slot.iter().zip(stereo) {
@@ -137,6 +141,7 @@ impl Uac2Streams for Loopback {
     }
 
     fn capture(&self, frame: u64, samples: &mut [i32]) {
+        raise_callback_thread();
         for (offset, stereo) in samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let (slot, tag) = self.slot(frame + offset as u64);
             let [left, right] = slot.each_ref().map(|sample| sample.load(Ordering::Relaxed));

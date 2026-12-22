@@ -1,7 +1,11 @@
 //! Live channel edits. Build resources on the command worker, move them at
 //! a block boundary, and return the old captures and plugins for teardown.
 use super::*;
-use crate::{automatic, dsp::Strip};
+use crate::{
+    automatic,
+    dsp::Strip,
+    plugins::{Chain, Effect},
+};
 use std::collections::HashMap;
 
 #[derive(Deserialize)]
@@ -56,8 +60,14 @@ pub(super) struct Inputs {
 #[derive(Default)]
 struct Lane {
     sources: Vec<(String, Source)>,
-    effects: Vec<Effect>,
+    chain: Option<Chain>,
     load_fault: Option<String>,
+}
+
+impl Lane {
+    fn effects(&self) -> &[Effect] {
+        self.chain.as_ref().map_or(&[], Chain::effects)
+    }
 }
 
 enum Source {
@@ -152,14 +162,14 @@ impl Source {
 /// Each effect loads in its own helper process. Start them together, so a
 /// chain waits for its slowest plugin instead of the sum of all of them.
 /// Report the first failure in chain order, as a serial load would.
-fn chain(
+fn load_chain(
     inserts: &[Insert],
     plugin: Option<&str>,
     stop: &AtomicBool,
-) -> Result<Vec<Effect>, String> {
+) -> Result<Option<Chain>, String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     if inserts.is_empty() && plugin.is_none() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let states = inserts
         .iter()
@@ -198,7 +208,7 @@ fn chain(
     if stop.load(Ordering::Acquire) {
         return Err("Mixer stopped".into());
     }
-    Ok(effects)
+    Ok(Chain::new(effects))
 }
 
 fn plugin_error(path: &str, message: String) -> String {
@@ -223,7 +233,7 @@ enum Edit {
     },
     Effects {
         index: usize,
-        next: Vec<Effect>,
+        next: Option<Chain>,
     },
 }
 
@@ -260,13 +270,13 @@ impl InputControl {
                 .map(|input| {
                     let dry = input.inserts.is_empty() && input.plugin.is_none();
                     (!dry).then(|| {
-                        scope.spawn(|| chain(&input.inserts, input.plugin.as_deref(), stop))
+                        scope.spawn(|| load_chain(&input.inserts, input.plugin.as_deref(), stop))
                     })
                 })
                 .collect();
             jobs.into_iter()
                 .map(|job| match job {
-                    None => Ok(Vec::new()),
+                    None => Ok(None),
                     Some(job) => job
                         .join()
                         .unwrap_or_else(|_| Err("Effect loading stopped unexpectedly.".into())),
@@ -276,16 +286,16 @@ impl InputControl {
         for (input, loaded) in plan.inputs.iter().zip(chains) {
             // A missing saved effect or capture must not disable unrelated
             // channels at launch. Live replacements remain transactional.
-            let (effects, load_fault) = match loaded {
-                Ok(effects) => (effects, None),
+            let (chain, load_fault) = match loaded {
+                Ok(chain) => (chain, None),
                 Err(e) => (
-                    vec![],
+                    None,
                     Some(format!("Effect chain unavailable. Using dry audio. {e}")),
                 ),
             };
             let mut spec = Spec {
                 effects: input.inserts.len() + usize::from(input.plugin.is_some()),
-                editors: effects.iter().map(Effect::editor_port).collect(),
+                editors: chain.as_ref().map(Chain::editor_ports).unwrap_or_default(),
                 ..Default::default()
             };
             let mut sources = Vec::with_capacity(input.sources.len());
@@ -308,7 +318,7 @@ impl InputControl {
             layout.channels.push(spec);
             channels.push(Lane {
                 sources,
-                effects,
+                chain,
                 load_fault,
             });
         }
@@ -478,8 +488,8 @@ impl InputControl {
                 if specs.iter().map(|s| s.effects).sum::<usize>() > 32 {
                     return Err("Choose at most 32 plugin instances.".into());
                 }
-                let next = chain(&inserts, plugin.as_deref(), &self.stop)?;
-                specs[index].editors = next.iter().map(Effect::editor_port).collect();
+                let next = load_chain(&inserts, plugin.as_deref(), &self.stop)?;
+                specs[index].editors = next.as_ref().map(Chain::editor_ports).unwrap_or_default();
                 Edit::Effects { index, next }
             }
         };
@@ -519,7 +529,6 @@ impl Inputs {
         mixer: &mut Mixer,
         levels: &mut Levels,
         blocks: &mut Vec<Block>,
-        voices: &mut Vec<Voice>,
     ) -> bool {
         let Ok(change) = self.receive.try_recv() else {
             return false;
@@ -553,15 +562,8 @@ impl Inputs {
             }
             Edit::Effects { index, next } => {
                 retired.load_fault = self.channels[index].load_fault.take();
-                retired.effects = std::mem::replace(&mut self.channels[index].effects, next);
+                retired.chain = std::mem::replace(&mut self.channels[index].chain, next);
             }
-        }
-        if retired
-            .sources
-            .iter()
-            .any(|(_, s)| matches!(s, Source::Board))
-        {
-            voices.clear();
         }
         change.auto.apply();
         self.peers.resize(blocks.len());
@@ -578,11 +580,11 @@ impl Inputs {
         blocks.fill(SILENCE);
         self.ports.render(blocks);
         self.peers.read(blocks);
+        let mut has_board = false;
         for (lane, block) in self.channels.iter_mut().zip(blocks) {
             for (_, source) in &mut lane.sources {
                 match source {
                     Source::Device { reader, .. } | Source::App { reader, .. } => {
-                        reader.begin(FRAMES);
                         reader.add_into(block);
                     }
                     Source::Tone => {
@@ -594,19 +596,26 @@ impl Inputs {
                             dst[1] += sample;
                         }
                     }
-                    Source::Board => voices.retain_mut(|v| v.render(block)),
+                    Source::Board => {
+                        has_board = true;
+                        voices.retain_mut(|v| v.render(block));
+                    }
                 }
             }
-            for effect in &mut lane.effects {
-                effect.process(block);
+            if let Some(chain) = &mut lane.chain {
+                chain.process(block);
             }
+        }
+        // Without a channel to play in, sounds must not wait for one.
+        if !has_board {
+            voices.clear();
         }
     }
     pub(super) fn activity(&self, meters: &mut Vec<Vec<crate::plugins::Activity>>) {
         meters.resize_with(self.channels.len(), Vec::new);
         for (row, lane) in meters.iter_mut().zip(&self.channels) {
             row.clear();
-            row.extend(lane.effects.iter().map(Effect::activity));
+            row.extend(lane.effects().iter().map(Effect::activity));
         }
     }
     pub(super) fn faults(&self, messages: &mut Vec<Option<String>>) {
@@ -616,7 +625,7 @@ impl Inputs {
                 *message = lane
                     .load_fault
                     .clone()
-                    .or_else(|| lane.effects.iter().find_map(Effect::failure));
+                    .or_else(|| lane.effects().iter().find_map(Effect::failure));
             }
         }
     }

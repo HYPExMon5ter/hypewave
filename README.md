@@ -93,7 +93,7 @@ The importer targets the Windows Wave Link 3 format. It reads recognized local s
 
 The mixer includes an 80 Hz high-pass filter, two shelving EQ controls, a noise gate and a compressor. HYPEWave supports stereo VST3 and VST2 effects, plus parameter-based Audio Units on macOS. The Mac host still needs testing on a Mac. Wave Link imports match unique installed filenames and can restore compatible component presets. Imported effects start bypassed unless enabled during review or in the channel editor.
 
-Choose **Audio effects → Add effect**. Click the plugin name to add it, or use the play icon for a temporary preview. **Keep effect** saves a preview to the chain. Only load plugins you trust. Each active effect runs in its own worker with your permissions and adds one 5 ms processing block.
+Choose **Audio effects → Add effect**. Click the plugin name to add it, or use the play icon for a temporary preview. **Keep effect** saves a preview to the chain. Only load plugins you trust. Each active effect runs in its own worker with your permissions. All effects on a channel together add 5 ms, or more if they need longer to process.
 
 **Double-click an enabled effect** or click its sliders button to open the plugin’s own interface. Changes reach the active processor. Close the plugin window to save the preset before quitting HYPEWave or changing the chain. HYPEWave reminds you once if you quit with a plugin window open. If an editor is unavailable, choose **⋮ → Parameters** to inspect and adjust individual values. Clearing overrides returns to the last stored preset or plugin defaults. [Agent control](docs/automation.md#configure-a-plugin) can apply overrides too.
 
@@ -101,7 +101,7 @@ On Windows, **Elgato EQ** now opens its own window by default. **Parameters** re
 
 Drag effects to reorder them. Right-click a row to rename, copy or remove it. Select several with Ctrl or Shift. Paste copies the preset and parameter values. **Settings → Effects** scans for installed plugins and manages blocked files. Blocking bypasses existing copies. Unblock and enable them explicitly to resume processing.
 
-If a worker fails, its input continues as dry audio. Review **Settings → Help → View session log** and choose **Audio effects → Retry effects**. A failed live chain replacement leaves the previous chain active.
+If a worker fails or stops responding for a second, its input continues as dry audio. Review **Settings → Help → View session log** and choose **Audio effects → Retry effects**. A failed live chain replacement leaves the previous chain active.
 
 Under **Audio effects**, each active insert shows whether its recent output differs from its input. **Passing audio unchanged** can be normal when a compressor or gate has no work to do. **Waiting for signal** means there is no recent non-silent comparison. Check the [Windows plugin test notes](docs/RELIABILITY.md#windows-effects-and-monitoring) before relying on an imported preset.
 

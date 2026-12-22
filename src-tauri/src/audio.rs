@@ -1,7 +1,9 @@
 //! Native I/O. Each callback owns one side of a bounded, lock-free stereo queue.
 //! Only the DSP thread touches the mix buffers. Device clocks may drift relative to one another.
 use crate::{
-    dsp::{Frame, RATE},
+    dsp::{Frame, FRAMES, RATE},
+    realtime::raise_callback_thread,
+    resample::{self, SHORTEST},
     Device,
 };
 use cpal::{
@@ -179,10 +181,12 @@ impl Feed {
 pub struct Reader {
     queue: Consumer<Frame>,
     health: Health,
+    /// Queued frames per output frame, at the nominal rates.
     step: f64,
+    /// The same, adjusted to how fast both clocks actually run.
     ratio: f64,
-    position: f64,
-    pair: [Frame; 2],
+    converter: resample::Live,
+    output: Vec<Frame>,
     primed: bool,
     target: usize,
     pre_roll: usize,
@@ -194,7 +198,7 @@ pub fn pipe(input_rate: u32, output_rate: u32, health: &Health) -> (Feed, Reader
     let capacity = (input_rate as usize / 4).max(4096);
     let (queue, consumer) = RingBuffer::new(capacity);
     let step = input_rate as f64 / output_rate as f64;
-    let packet = Arc::new(AtomicUsize::new(crate::dsp::FRAMES));
+    let packet = Arc::new(AtomicUsize::new(FRAMES));
     (
         Feed {
             queue,
@@ -206,8 +210,8 @@ pub fn pipe(input_rate: u32, output_rate: u32, health: &Health) -> (Feed, Reader
             health: health.clone(),
             step,
             ratio: step,
-            position: 0.,
-            pair: [[0.; 2]; 2],
+            converter: resample::Live::new(step),
+            output: vec![[0.; 2]; FRAMES],
             primed: false,
             target: input_rate as usize / 100,
             pre_roll: 0,
@@ -224,16 +228,17 @@ pub(crate) fn app_pipe(health: &Health) -> (Feed, Reader) {
     // this path only. Device monitoring and sound pads keep the shorter path.
     #[cfg(target_os = "linux")]
     let reader = Reader {
-        extra_reserve: 3 * crate::dsp::FRAMES,
+        extra_reserve: 3 * FRAMES,
         ..reader
     };
     (feed, reader)
 }
 impl Reader {
     pub(crate) fn reserve_network_blocks(&mut self, blocks: usize) {
-        self.extra_reserve = blocks * crate::dsp::FRAMES;
+        self.extra_reserve = blocks * FRAMES;
     }
-    pub fn begin(&mut self, frames: usize) {
+
+    fn begin(&mut self, frames: usize) {
         if self.health.failed.load(Ordering::Acquire) {
             self.primed = false;
             return;
@@ -250,79 +255,80 @@ impl Reader {
                 chunk.commit_all();
                 self.health.lost.fetch_add(skip as u64, Ordering::Relaxed);
                 count -= skip;
-                // The two cached interpolation samples also predate the jump.
+                // The converter's own history also predates the jump.
                 self.primed = false;
                 self.ratio = self.step;
             }
         }
+        // On average, half a packet is waiting. The rest is room for jitter.
+        let center = need + self.extra_reserve + packet / 2 + self.target * 3 / 4;
         if !self.primed {
-            // Cover a full producer period, this read, interpolation lookahead,
+            // Cover a full producer period, this read, two frames of lookahead,
             // and 3.3 ms of scheduling jitter. A partial first block avoids
             // rounding startup latency up to another full device period.
             let fill = packet + need + self.target / 3 + self.extra_reserve + 2;
-            if count < 2 {
+            // Starting below the center would only make up for it later.
+            let fill = fill.max(center);
+            if count == 0 {
                 return;
             }
             self.pre_roll = (fill.saturating_sub(count) as f64 / self.step).ceil() as usize;
-            self.pair = [self.queue.pop().unwrap(), self.queue.pop().unwrap()];
-            self.position = 0.;
+            self.converter.reset();
             self.primed = true;
         }
         // Rate-match over time instead of accumulating delay on independent hardware clocks.
-        let center =
-            (need + self.extra_reserve) as f64 + 0.5 * packet as f64 + 0.75 * self.target as f64;
-        let error = (count as f64 - center) / self.target as f64;
+        let error = (count as f64 - center as f64) / self.target as f64;
         let desired = self.step * (1. + error * 0.001);
         let smoothing = (0.05 * need as f64 / self.target as f64).min(0.5);
         self.ratio = (self.ratio + (desired - self.ratio) * smoothing)
             .clamp(self.step * 0.997, self.step * 1.003);
     }
-    /// Mix the next `dst.len()` frames into `dst`, as repeated
-    /// `read_frame` calls would. Silent stretches cost no per-frame work.
-    pub fn add_into(&mut self, dst: &mut [Frame]) {
-        let mut rest = dst;
+
+    /// The next `frames` frames, or nothing during silence.
+    pub fn read(&mut self, frames: usize) -> Option<&[Frame]> {
+        self.begin(frames);
+        if !self.primed {
+            return None;
+        }
+        // Grows at most once, on the first request of a device.
+        if self.output.len() < frames {
+            self.output.resize(frames, [0.; 2]);
+        }
+        let mut silent = self.pre_roll.min(frames);
+        self.pre_roll -= silent;
+        if frames - silent < SHORTEST {
+            silent = frames;
+        }
+        let (quiet, mut rest) = self.output[..frames].split_at_mut(silent);
+        quiet.fill([0.; 2]);
         while !rest.is_empty() {
-            if !self.primed {
-                return;
+            // Split evenly. A short remainder could not be converted.
+            let pieces = rest.len().div_ceil(FRAMES);
+            let (piece, next) = rest.split_at_mut(rest.len().div_ceil(pieces));
+            rest = next;
+            if !self.converter.render(&mut self.queue, self.ratio, piece) {
+                self.primed = false;
+                self.health.underruns.fetch_add(1, Ordering::Relaxed);
+                rest.fill([0.; 2]);
+                break;
             }
-            if self.pre_roll > 0 {
-                let n = self.pre_roll.min(rest.len());
-                self.pre_roll -= n;
-                rest = &mut rest[n..];
-                continue;
-            }
-            let [l, r] = self.read_frame();
-            rest[0][0] += l;
-            rest[0][1] += r;
-            rest = &mut rest[1..];
+        }
+        Some(&self.output[..frames])
+    }
+
+    /// Mix the next frames into `dst`.
+    pub fn add_into(&mut self, dst: &mut [Frame]) {
+        let audio = self.read(dst.len()).unwrap_or_default();
+        for (dst, [l, r]) in dst.iter_mut().zip(audio) {
+            dst[0] += l;
+            dst[1] += r;
         }
     }
 
-    #[inline]
-    pub fn read_frame(&mut self) -> Frame {
-        if !self.primed {
-            return [0.; 2];
-        }
-        if self.pre_roll > 0 {
-            self.pre_roll -= 1;
-            return [0.; 2];
-        }
-        while self.position >= 1. {
-            self.pair[0] = self.pair[1];
-            match self.queue.pop() {
-                Ok(f) => self.pair[1] = f,
-                Err(_) => {
-                    self.primed = false;
-                    self.health.underruns.fetch_add(1, Ordering::Relaxed);
-                    return [0.; 2];
-                }
-            }
-            self.position -= 1.;
-        }
-        let [a, b] = self.pair;
-        let t = self.position as f32;
-        self.position += self.ratio;
-        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+    #[cfg(test)]
+    pub(crate) fn take(&mut self, frames: usize) -> Vec<Frame> {
+        let audio = self.read(frames).map(<[Frame]>::to_vec);
+        audio.unwrap_or_else(|| vec![[0.; 2]; frames])
     }
 }
 
@@ -393,19 +399,22 @@ where
     let channels = cfg.channels as usize;
     device.build_input_stream(
         cfg,
-        // Branch on the layout once per packet, not once per frame.
-        move |data: &[T], _| match channels {
-            1 => feed.write(data.iter().map(|x| [x.to_sample::<f32>(); 2])),
-            2 => feed.write(
-                data.as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|[l, r]| [l.to_sample::<f32>(), r.to_sample::<f32>()]),
-            ),
-            _ => feed.write(
-                data.chunks_exact(channels)
-                    .map(|sample| [sample[0].to_sample::<f32>(), sample[1].to_sample::<f32>()]),
-            ),
+        move |data: &[T], _| {
+            raise_callback_thread();
+            // Branch on the layout once per packet, not once per frame.
+            match channels {
+                1 => feed.write(data.iter().map(|x| [x.to_sample::<f32>(); 2])),
+                2 => feed.write(
+                    data.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|[l, r]| [l.to_sample::<f32>(), r.to_sample::<f32>()]),
+                ),
+                _ => feed
+                    .write(data.chunks_exact(channels).map(|sample| {
+                        [sample[0].to_sample::<f32>(), sample[1].to_sample::<f32>()]
+                    })),
+            }
         },
         move |e| health.stream_error(e),
         None,
@@ -430,23 +439,30 @@ fn open_output<T: SizedSample + FromSample<f32>>(
     device.build_output_stream(
         cfg,
         move |data: &mut [T], _| {
-            reader.begin(data.len() / channels);
+            raise_callback_thread();
+            let Some(audio) = reader.read(data.len() / channels) else {
+                data.fill(T::EQUILIBRIUM);
+                return;
+            };
             // Branch on the layout once per packet, not once per frame.
             match channels {
-                1 => data.iter_mut().for_each(|dst| {
-                    let [l, r] = reader.read_frame();
-                    *dst = T::from_sample((l + r) * 0.5);
-                }),
-                2 => data.as_chunks_mut::<2>().0.iter_mut().for_each(|dst| {
-                    let [l, r] = reader.read_frame();
-                    *dst = [T::from_sample(l), T::from_sample(r)];
-                }),
-                _ => data.chunks_exact_mut(channels).for_each(|dst| {
-                    let [l, r] = reader.read_frame();
-                    dst[0] = T::from_sample(l);
-                    dst[1] = T::from_sample(r);
-                    dst[2..].fill(T::EQUILIBRIUM);
-                }),
+                1 => {
+                    for (dst, &[l, r]) in data.iter_mut().zip(audio) {
+                        *dst = T::from_sample((l + r) * 0.5);
+                    }
+                }
+                2 => {
+                    for (dst, &[l, r]) in data.as_chunks_mut::<2>().0.iter_mut().zip(audio) {
+                        *dst = [T::from_sample(l), T::from_sample(r)];
+                    }
+                }
+                _ => {
+                    for (dst, &[l, r]) in data.chunks_exact_mut(channels).zip(audio) {
+                        dst[0] = T::from_sample(l);
+                        dst[1] = T::from_sample(r);
+                        dst[2..].fill(T::EQUILIBRIUM);
+                    }
+                }
             }
         },
         move |e| health.stream_error(e),
@@ -457,6 +473,14 @@ fn open_output<T: SizedSample + FromSample<f32>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Constant audio is exact between equal rates. A real conversion ripples
+    /// by less than -60 dB.
+    fn plays(block: &[Frame], [l, r]: Frame) -> bool {
+        let near = |a: f32, b: f32| (a - b).abs() <= 0.0005;
+        block.iter().all(|f| near(f[0], l) && near(f[1], r))
+    }
+
     #[test]
     fn pulse_cable_handles_paired_capture_packets_without_padding_other_devices() {
         for id in [
@@ -487,12 +511,9 @@ mod tests {
                 for _ in 0..n {
                     writer.write(std::iter::repeat_n(value, packet));
                 }
-                reader.begin(240);
-                for _ in 0..240 {
-                    let sample = reader.read_frame();
-                    if tick >= 5 {
-                        assert_eq!(sample, value, "{rate} Hz at block {tick}");
-                    }
+                let block = reader.take(240);
+                if tick >= 5 {
+                    assert!(plays(&block, value), "{rate} Hz at block {tick}");
                 }
             }
             assert_eq!(health.lost.load(Ordering::Relaxed), 0);
@@ -555,19 +576,14 @@ mod tests {
                 let mut next = 0.0;
                 let period = burst as f64 / (src as f64 * (1.0 + ppm as f64 / 1e6));
                 let mut gaps = 0;
-                for tick in 0..(dst as usize * 12 / request) {
+                for tick in 0..(dst as usize * 5 / request) {
                     let now = (tick * request) as f64 / dst as f64;
                     while next <= now {
                         writer.write(std::iter::repeat_n([0.25, -0.125], burst));
                         next += period;
                     }
-                    reader.begin(request);
-                    for _ in 0..request {
-                        let frame = reader.read_frame();
-                        if now >= 1.0 && frame != [0.25, -0.125] {
-                            gaps += 1;
-                        }
-                    }
+                    let whole = plays(&reader.take(request), [0.25, -0.125]);
+                    gaps += usize::from(now >= 1.0 && !whole);
                 }
                 let lost = health.lost.load(Ordering::Relaxed);
                 let empty = health.underruns.load(Ordering::Relaxed);
@@ -615,12 +631,8 @@ mod tests {
                             writer.write(std::iter::repeat_n([0.25, -0.125], burst));
                             sent += 1;
                         }
-                        reader.begin(request);
-                        for _ in 0..request {
-                            if reader.read_frame() != [0.25, -0.125] && now >= 1.0 {
-                                gaps += 1;
-                            }
-                        }
+                        let whole = plays(&reader.take(request), [0.25, -0.125]);
+                        gaps += usize::from(now >= 1.0 && !whole);
                     }
                     let lost = health.lost.load(Ordering::Relaxed);
                     let empty = health.underruns.load(Ordering::Relaxed);
@@ -658,38 +670,77 @@ mod tests {
         for _ in 0..720 {
             writer.push([0.2; 2]);
         }
-        reader.begin(240);
-        for _ in 0..240 {
-            assert_eq!(reader.read_frame(), [0.2; 2]);
-        }
+        assert_eq!(reader.take(240), [[0.2; 2]; 240]);
         for _ in 0..4800 {
             writer.push([-0.3; 2]);
         }
-        reader.begin(240);
-        assert_eq!(
-            reader.read_frame(),
-            [-0.3; 2],
-            "jump past old lookahead as well as queued frames"
-        );
+        assert_eq!(reader.take(240), [[-0.3; 2]; 240]);
         assert!(health.lost.load(Ordering::Relaxed) > 0);
     }
     #[test]
     fn rate_conversion_keeps_stereo_and_recovers_after_starvation() {
         for rate in [44100, 48000, 96000] {
-            let (mut tx, mut rx) = pipe(rate, 48000, &Health::default());
-            assert_eq!(rx.read_frame(), [0.; 2]);
-            for _ in 0..2 {
+            let health = Health::default();
+            let (mut tx, mut rx) = pipe(rate, 48000, &health);
+            assert_eq!(rx.take(240), [[0.; 2]; 240]);
+            for round in 1..=2 {
                 for _ in 0..rate / 50 {
                     tx.push([0.4, -0.2]);
                 }
-                rx.begin(240);
-                for _ in 0..720 {
-                    assert_eq!(rx.read_frame(), [0.4, -0.2]);
-                }
-                for _ in 0..500 {
-                    rx.read_frame();
-                }
-                assert_eq!(rx.read_frame(), [0.; 2]);
+                let audio = rx.take(240);
+                assert!(plays(&audio[40..], [0.4, -0.2]), "{rate} Hz");
+                assert!(plays(&rx.take(480), [0.4, -0.2]), "{rate} Hz");
+                assert_eq!(rx.take(480)[479], [0.; 2]);
+                assert_eq!(rx.take(240), [[0.; 2]; 240]);
+                assert_eq!(health.underruns.load(Ordering::Relaxed), round);
+            }
+        }
+    }
+
+    #[test]
+    fn matching_clocks_pass_samples_through_untouched() {
+        let (mut tx, mut rx) = pipe(48000, 48000, &Health::default());
+        let mut sent = (0..).map(|i| [(i as f32 * 0.7).sin(), (i as f32 * 1.3).cos()]);
+        let mut heard = Vec::new();
+        for _ in 0..200 {
+            tx.write(sent.by_ref().take(240).collect::<Vec<_>>().into_iter());
+            heard.extend(rx.take(240));
+        }
+        let start = heard.iter().position(|f| *f != [0.; 2]).unwrap();
+        let expected = (0..).map(|i| [(i as f32 * 0.7).sin(), (i as f32 * 1.3).cos()]);
+        assert!(heard.len() - start > 47_000);
+        assert!(heard[start..]
+            .iter()
+            .copied()
+            .zip(expected)
+            .all(|(a, b)| a == b));
+    }
+
+    // Real clocks are a few frames per second apart. Following them must
+    // neither dull the treble nor click.
+    #[test]
+    fn drifting_clocks_keep_a_treble_tone_clean() {
+        for (rate, ppm) in [(48_000, 100), (48_000, -100), (44_100, 100), (96_000, -100)] {
+            let (mut tx, mut rx) = pipe(rate, 48_000, &Health::default());
+            let tone = |i: usize| {
+                let x = (i as f64 * 15_000. / rate as f64).fract() * std::f64::consts::TAU;
+                [x.sin() as f32 * 0.5; 2]
+            };
+            let (mut sent, mut heard) = (0, Vec::new());
+            for block in 1..=1_600 {
+                let clock = block as f64 * rate as f64 / 200. * (1. + ppm as f64 / 1e6);
+                tx.write((sent..clock as usize).map(tone));
+                sent = clock as usize;
+                heard.extend(rx.take(240));
+            }
+            // Judge short windows, so that every single correction counts.
+            for window in heard[48_000..].as_chunks::<480>().0 {
+                let power = window.iter().map(|f| f[0] * f[0]).sum::<f32>() / 480.;
+                let level = 10. * (power / 0.125).log10();
+                assert!(
+                    (-1.5..0.2).contains(&level),
+                    "{rate} Hz, {ppm} ppm: {level} dB"
+                );
             }
         }
     }

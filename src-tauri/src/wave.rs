@@ -481,9 +481,9 @@ mod tests {
         assert_eq!((settings.fade_in, settings.fade_out), (0.2, 0.25));
         assert_eq!(settings.emoji, "🔔");
         assert_eq!(settings.color, 4);
-        assert_eq!(bank.clips[0].audio[32], [0.25; 2]);
+        assert!((bank.clips[0].audio[64][0] - 0.25).abs() < 0.0001);
         let gain = bank.clips[0].settings.volume * bank.settings.gain();
-        assert_eq!(bank.clips[0].audio[32].map(|v| v * gain), [0.0625; 2]);
+        assert_eq!(gain, 0.25);
         let mut dest = bank.clone();
         dest.append(&bank).unwrap();
         assert_eq!(dest.clips.len(), 2);

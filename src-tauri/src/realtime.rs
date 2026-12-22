@@ -24,6 +24,21 @@ impl Realtime {
     }
 }
 
+/// Raise a thread that belongs to an audio library, from inside its callback.
+/// These libraries leave their threads at normal priority, where a busy CPU
+/// can delay a device past its deadline. Only the first call on a thread does
+/// any work. CoreAudio already calls back on real-time threads of its own.
+pub(crate) fn raise_callback_thread() {
+    #[cfg(not(target_os = "macos"))]
+    {
+        thread_local!(static RAISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        if !RAISED.replace(true) {
+            // Nothing to restore. The thread ends with its stream.
+            std::mem::forget(Realtime::enter());
+        }
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use windows::{
@@ -155,6 +170,20 @@ mod tests {
             assert_eq!(tiny(), 0.);
         }
         assert!(tiny() > 0.);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_callback_thread_stays_raised_between_calls() {
+        std::thread::spawn(|| {
+            for _ in 0..2 {
+                raise_callback_thread();
+                let tiny = std::hint::black_box(f32::MIN_POSITIVE) * std::hint::black_box(0.01f32);
+                assert_eq!(tiny, 0.);
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[cfg(target_os = "linux")]
