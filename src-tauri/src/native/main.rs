@@ -35,7 +35,7 @@ use gpui::{
     div, prelude::*, px, rgba, size, Bounds, Context, Div, Entity, FocusHandle, FontWeight,
     MouseButton, SharedString, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
-use hypewave::{plugins, Device};
+use hypewave::{audio::Watch, plugins, Device};
 use jobs::background;
 use meters::{meter, Meter, Shape};
 use profile::*;
@@ -193,6 +193,14 @@ struct Wizard {
     review: bool,
     app: usize,
 }
+/// The cables from last session. They connect while the mixer is in use.
+#[derive(Default)]
+enum LastCables {
+    #[default]
+    Settled,
+    Connecting,
+    Connected(Result<()>),
+}
 struct Mixer {
     s: Studio,
     body: Entity<meters::Body>,
@@ -221,11 +229,12 @@ struct Mixer {
     installing: bool,
     /// Cables finished installing. The workspace learns of it once it is idle.
     installed: bool,
+    last_cables: LastCables,
     restart: bool,
     count: usize,
     auto_scan: bool,
-    output_scan: bool,
-    outputs_due: Instant,
+    watch: Option<Watch>,
+    lookout: mixer::Lookout,
     output_retries: mixer::Retries,
     editing: Option<(usize, usize)>,
     /// The user was told once that closing now discards plugin window changes.
@@ -239,6 +248,8 @@ struct Mixer {
     peers: peers::PeerUi,
     deck: stream_deck::Options,
     minimize_once: bool,
+    /// The user has clicked in the window since it opened.
+    used: bool,
     hardware: hardware::DevicePanel,
     backups: backups::Backups,
     backup_due: Option<Instant>,
@@ -296,11 +307,12 @@ impl Mixer {
             usb: String::new(),
             installing: false,
             installed: false,
+            last_cables: Default::default(),
             restart: false,
             count: 1,
             auto_scan: false,
-            output_scan: false,
-            outputs_due: Instant::now() + Duration::from_secs(3),
+            watch: None,
+            lookout: Default::default(),
             output_retries: Default::default(),
             editing: None,
             close_warned: false,
@@ -313,6 +325,7 @@ impl Mixer {
             peers: Default::default(),
             deck: Default::default(),
             minimize_once: false,
+            used: false,
             hardware: Default::default(),
             backups: Default::default(),
             backup_due: None,
@@ -360,11 +373,14 @@ impl Mixer {
             "Opening audio…",
             cx,
             |s| {
+                // Watch first, so no change is missed while loading.
+                let watch = Watch::start();
                 *s = Studio::load(storage::data_dir()?);
                 let previous = s.dir.as_deref().and_then(updates::previous);
-                Ok((hypewave::wave::installed().is_some(), previous))
+                Ok((hypewave::wave::installed().is_some(), previous, watch))
             },
-            |v, (wave, previous), _| {
+            |v, (wave, previous, watch), cx| {
+                v.watch = watch;
                 v.updates.start(&v.s.w.updates, previous);
                 if v.s.w.agent {
                     v.enable_agent(true)
@@ -373,11 +389,11 @@ impl Mixer {
                     v.panel = Some(Panel::Offer)
                 } else if !v.s.w.setup_done {
                     v.panel = Some(Panel::Wizard)
-                } else if v.s.w.start_minimized
-                    && v.s.warning.is_empty()
-                    && v.s.status.fault.is_none()
-                {
-                    v.minimize_once = true
+                }
+                if v.s.w.cables > 0 {
+                    v.restore_cables(cx)
+                } else {
+                    v.started()
                 }
             },
         );
@@ -433,6 +449,25 @@ impl Mixer {
         })
         .detach();
         view
+    }
+    /// Everything from last session is back, or has said why it isn't.
+    /// Minimize if wanted, unless the user is needed or already at work here.
+    fn started(&mut self) {
+        self.minimize_once = self.s.w.start_minimized
+            && !self.used
+            && self.panel.is_none()
+            && self.s.warning.is_empty()
+            && self.s.status.fault.is_none();
+    }
+    fn restore_cables(&mut self, cx: &mut Context<Self>) {
+        self.last_cables = LastCables::Connecting;
+        let s = self.s.clone();
+        let connect = background(cx, move || s.restore_cables());
+        cx.spawn(async move |this, cx| {
+            let result = connect.await;
+            let _ = this.update(cx, |v, _| v.last_cables = LastCables::Connected(result));
+        })
+        .detach()
     }
     fn enable_agent(&mut self, on: bool) {
         match self.agent.enable(on, self.requests.clone()) {
@@ -604,18 +639,41 @@ impl Mixer {
         cx.notify();
         false
     }
+    /// Take in cables that were installed or connected in the background,
+    /// between the user's edits.
     fn cables_tick(&mut self, cx: &mut Context<Self>) {
-        if self.installed
-            && self.busy.is_empty()
-            && self.editing.is_none()
-            && !self.check.recording()
-        {
-            self.installed = false;
+        if !self.accepts_devices() || self.drag.is_some() {
+            return;
+        }
+        if std::mem::take(&mut self.installed) {
             self.s.w.finish_cables = true;
             self.s.w.cable_dismissed = false;
             self.changed();
-            self.refresh(cx);
+            return self.refresh(cx);
         }
+        match std::mem::take(&mut self.last_cables) {
+            LastCables::Connected(result) => self.work(
+                "Opening virtual cables…",
+                cx,
+                |s| {
+                    s.open_cables(result);
+                    Ok(())
+                },
+                |v, _, _| {
+                    v.count_cables();
+                    v.refresh_stream_choices();
+                    v.started()
+                },
+            ),
+            waiting => self.last_cables = waiting,
+        }
+    }
+    fn connecting_cables(&self) -> bool {
+        !matches!(self.last_cables, LastCables::Settled)
+    }
+    /// Offer the number of cables connected now, or a first one.
+    fn count_cables(&mut self) {
+        self.count = self.s.cables.as_ref().map_or(1, |c| c.count.max(1))
     }
     fn persist_now(&mut self) {
         if let Some(dir) = &self.s.dir {
@@ -726,7 +784,7 @@ impl Mixer {
         self.panel = Some(p);
         self.info.clear();
         if p == Panel::Cables {
-            self.count = self.s.cables.as_ref().map_or(1, |c| c.count.max(1))
+            self.count_cables()
         }
     }
     fn dismiss(&mut self) {

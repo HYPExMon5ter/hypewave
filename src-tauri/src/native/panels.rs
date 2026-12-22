@@ -462,7 +462,9 @@ impl Mixer {
                     }
                 }
             }
-            if c.supported && !self.restart && !self.installing {
+            if self.connecting_cables() {
+                body = body.child(note("Connecting the cables from last time…"))
+            } else if c.supported && !self.restart && !self.installing {
                 body = body
                     .child(
                         row()
@@ -490,7 +492,7 @@ impl Mixer {
                             })),
                     )
                     .child(note(format!(
-                        "{} connected. HYPEWave reconnects the same number when it opens and releases them when it quits. Applying changes briefly reconnects audio. Select zero to stop using cables.",
+                        "{} connected. HYPEWave reconnects the same number when it opens and releases them when it quits. Select zero to stop using cables.",
                         c.count
                     )));
             }

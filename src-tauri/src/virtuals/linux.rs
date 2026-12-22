@@ -82,10 +82,17 @@ impl Module {
             "channels=2",
             "channel_map=front-left,front-right",
         ];
-        if input {
+        let loaded = if input {
             args.push(&master);
-        }
-        let id = pactl(socket, &args)?
+            pactl(socket, &args)
+        } else {
+            // PulseAudio fills an idle sink two seconds ahead, and an app that
+            // opens the cable waits that long for sound. This limits it to
+            // 50 ms. Old versions refuse the option.
+            let quick = [&args[..], &["norewinds=1"]].concat();
+            pactl(socket, &quick).or_else(|_| pactl(socket, &args))
+        };
+        let id = loaded?
             .trim()
             .parse()
             .map_err(|_| "pactl did not return the new module ID.".to_string())?;
@@ -272,13 +279,15 @@ mod tests {
             }));
             id.to_owned()
         };
+        let devices = audio::Devices::default();
         let health = audio::Health::default();
-        let (mut first, a) = audio::input(&find("inputs", 1), &health).unwrap();
+        let (mut first, a) = audio::input(&devices, &find("inputs", 1), &health).unwrap();
         eprintln!("Opening the second input.");
         let second_health = audio::Health::default();
-        let (mut second, b) = audio::input(&find("inputs", 2), &second_health).unwrap();
+        let (mut second, b) = audio::input(&devices, &find("inputs", 2), &second_health).unwrap();
         eprintln!("Opening the output.");
-        let (mut out, c) = audio::output(&find("outputs", 1), &audio::Health::default()).unwrap();
+        let (mut out, c) =
+            audio::output(&devices, &find("outputs", 1), &audio::Health::default()).unwrap();
         eprintln!("Sending tone.");
         let mut heard = 0;
         let mut leakage = 0;
@@ -422,7 +431,7 @@ mod tests {
                 })
                 .unwrap();
             let (mut signal, stream) =
-                audio::output(&find("outputs", 2), &audio::Health::default()).unwrap();
+                audio::output(&devices, &find("outputs", 2), &audio::Health::default()).unwrap();
             mixer.status();
             let start = std::time::Instant::now();
             for tick in 0..260 {

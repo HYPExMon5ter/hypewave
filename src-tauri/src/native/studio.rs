@@ -122,6 +122,8 @@ pub struct Studio {
     audio: Arc<Audio>,
 }
 impl Studio {
+    /// Read everything saved and start the audio. Cables from last session
+    /// take seconds to appear, so `restore_cables` connects them separately.
     pub fn load(dir: PathBuf) -> Self {
         let mut s = Self {
             dir: Some(dir.clone()),
@@ -174,8 +176,18 @@ impl Studio {
             }
         }
         s.check_cables();
-        s.restore_cables();
         s.inventory = audio::inventory();
+        if s.w.cables > 0 {
+            // A cable listed now was left behind by a crash and will soon be
+            // gone. Routes wait for the ones this session connects.
+            s.forget_cables(0);
+            if let Some(status) = s.cables.clone().filter(|c| !c.supported) {
+                // Without USBip there is nothing to retry. Stop asking every
+                // launch.
+                s.w.cables = 0;
+                s.warn_about_cables(&status.message);
+            }
+        }
         s.w.profile.rebind_cables(&s.inventory);
         s.w.profile.select_smart_output(&s.inventory);
         s.reconnect();
@@ -277,20 +289,35 @@ impl Studio {
                 .any(|d| &d.id == id)
         })
     }
+    /// Look for devices and apps again. Devices that failed or came back are
+    /// opened while everything that works keeps playing.
     pub fn refresh(&mut self) {
         if self.simulated {
             return;
         }
         self.inventory = audio::inventory();
-        if self.w.profile.select_smart_output(&self.inventory)
-            || !self.status.running
-            || !self.status.device_faults.is_empty()
-            || self.returned(&self.inventory)
-        {
-            self.reconnect()
-        } else {
-            self.sync()
+        self.w.profile.rebind_cables(&self.inventory);
+        self.w.profile.select_smart_output(&self.inventory);
+        self.poll();
+        if !self.status.running {
+            return self.reconnect();
         }
+        if let Err(e) = self.recover() {
+            self.warning = format!("Audio unavailable. {e}")
+        }
+        self.note_unopened();
+        self.poll();
+        self.sync()
+    }
+    fn recover(&self) -> Result<()> {
+        let plan = self.p().plan(Some(&self.inventory));
+        let guard = self.audio.session.lock().map_err(|_| "Mixer unavailable")?;
+        let live = guard.as_ref().ok_or("Audio is reconnecting.")?;
+        let (inputs, outputs) = (live.input_control()?, live.output_control()?);
+        // Opening a device can take a while. Let the meters move meanwhile.
+        drop(guard);
+        outputs.recover(&plan.outputs, &self.p().device_levels)?;
+        inputs.recover(&plan.inputs)
     }
     pub fn sync(&mut self) {
         let (routes, omitted) = detection::detect(self.p(), &self.inventory.apps);
@@ -582,40 +609,43 @@ impl Studio {
             self.cables = self.audio.cables.lock().ok().map(|c| c.status())
         }
     }
-    /// Attach the cables saved last session before audio starts, so mixes
-    /// open their cable outputs straight away.
-    fn restore_cables(&mut self) {
-        let saved = self.w.cables;
-        if saved == 0 {
-            return;
+    /// Attach the cables saved last session. Slow, and touches nothing else,
+    /// so the mixer can be in use meanwhile. `open_cables` finishes the job.
+    pub fn restore_cables(&self) -> Result<()> {
+        self.connect_cables(self.w.cables)
+    }
+    /// Start using the cables that `restore_cables` attached. The saved count
+    /// stays after a failure, so the next launch tries again.
+    pub fn open_cables(&mut self, restored: Result<()>) {
+        if let Err(e) = restored {
+            self.warn_about_cables(&e)
         }
-        let Some(status) = self.cables.clone() else {
-            return;
-        };
-        let problem = if !status.supported {
-            // Without USBip there is nothing to retry. Stop asking every launch.
-            self.w.cables = 0;
-            Some(status.message)
-        } else {
-            // Keep the saved count after a failure, so the next launch retries.
-            self.connect_cables(saved).err()
-        };
-        if let Some(e) = problem {
-            if !self.warning.is_empty() {
-                self.warning.push(' ');
-            }
-            self.warning.push_str(&format!(
-                "Could not reconnect your virtual cables. {e} Open Virtual devices to try again."
-            ));
+        self.check_cables();
+        self.refresh()
+    }
+    fn warn_about_cables(&mut self, problem: &str) {
+        if !self.warning.is_empty() {
+            self.warning.push(' ');
         }
+        self.warning.push_str(&format!(
+            "Could not reconnect your virtual cables. {}. Open Virtual devices to try again.",
+            problem.trim_end_matches('.')
+        ));
+    }
+    /// Treat the cables after the first `keep` as gone.
+    fn forget_cables(&mut self, keep: usize) {
+        use super::broadcast::native_cable;
+        let stays = |d: &Device| native_cable(&d.name).is_none_or(|n| usize::from(n) <= keep);
+        self.inventory.inputs.retain(stays);
+        self.inventory.outputs.retain(stays);
     }
     /// Attach or release cables, then wait until the system lists exactly
     /// the attached ones. Windows adds a cable's endpoints a moment after
     /// USB/IP reports the attachment, and installs it first the very first
-    /// time, which took 12 seconds in testing. As each cable's microphone
-    /// appears Windows may make it the default communications device, so
-    /// give the earlier defaults back while waiting.
-    fn connect_cables(&mut self, n: usize) -> Result<()> {
+    /// time, which took 12 seconds in testing. As each cable appears Windows
+    /// may make it a default device, so give the earlier defaults back while
+    /// waiting.
+    fn connect_cables(&self, n: usize) -> Result<()> {
         use std::time::{Duration, Instant};
         let mut cables = self
             .audio
@@ -625,20 +655,19 @@ impl Studio {
         let before = cables.status().count;
         let defaults = virtuals::Defaults::save();
         let result = cables.set_count(n);
+        let attached = cables.status().count;
         drop(cables);
-        self.check_cables();
-        let attached = self.cables.as_ref().map_or(0, |c| c.count);
         let deadline = Instant::now() + Duration::from_secs(30);
         let listed = loop {
             let listed = cables_listed(&audio::hardware(), attached, before);
+            if let Err(e) = defaults.restore() {
+                eprintln!("Could not restore the default audio devices: {e}");
+            }
             if listed || Instant::now() >= deadline {
                 break listed;
             }
             std::thread::sleep(Duration::from_millis(250));
         };
-        if let Err(e) = defaults.restore() {
-            eprintln!("Could not restore the default audio devices: {e}");
-        }
         if !listed {
             return result.and(Err(
                 "The system is still adding the cables. Choose Refresh devices in a moment.".into(),
@@ -646,20 +675,20 @@ impl Studio {
         }
         result
     }
+    /// Change the number of cables while everything else keeps playing.
     pub fn resize(&mut self, n: usize) -> Result<()> {
         if self.simulated {
             return Err("Cable attachment is disabled in the visual fixture.".into());
         }
-        self.audio
-            .session
-            .lock()
-            .map_err(|_| "Audio unavailable")?
-            .take();
+        // Close the cables that go before they do. An audio server could move
+        // their sound to the speakers. This only fails if the mixer stopped,
+        // and then the refresh below starts it again.
+        self.forget_cables(n);
+        let _ = self.recover();
         let result = self.connect_cables(n);
+        self.check_cables();
         self.w.cables = self.cables.as_ref().map_or(0, |c| c.count);
-        self.inventory = audio::inventory();
-        self.w.profile.rebind_cables(&self.inventory);
-        self.reconnect();
+        self.refresh();
         if n > 0 && result.is_ok() {
             self.w.finish_cables = false
         }
@@ -762,6 +791,20 @@ mod tests {
     }
 
     #[test]
+    fn forgetting_cables_keeps_lower_numbers_and_other_devices() {
+        let mut s = Studio {
+            inventory: attached(3),
+            ..Default::default()
+        };
+        s.inventory.outputs.push(device("phones", "Headphones"));
+        s.inventory.inputs.push(device("mic", "Mic"));
+        s.forget_cables(1);
+        let ids = |list: &[Device]| list.iter().map(|d| d.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&s.inventory.outputs), ["out1", "phones"]);
+        assert_eq!(ids(&s.inventory.inputs), ["in1", "mic"]);
+    }
+
+    #[test]
     fn saved_routes_follow_a_cable_whose_endpoint_changed() {
         let mut p = Profile::new(Layout::Default);
         let old_out = cable("old-out", "Speakers (HYPEWave Cable 2)");
@@ -818,6 +861,108 @@ mod tests {
         assert!(s.returned(&inv));
         inv.outputs.push(device("phones", "Headphones"));
         assert!(s.p().missing(&inv).is_empty());
+    }
+
+    #[test]
+    fn losing_a_device_does_not_restart_the_mixer() {
+        let mut s = Studio::default();
+        let mut p = Profile::new(Layout::Board);
+        p.monitor = Some(device("phones", "Headphones"));
+        s.inventory.outputs = vec![device("phones", "Headphones")];
+        s.apply(p, Edit::Layout).unwrap();
+        s.board_session(|session| session.play(Some((7, vec![[0.2; 2]; 96_000].into(), false))))
+            .unwrap();
+        s.poll();
+        assert_eq!(s.status.device_faults.len(), 1);
+        assert!(s.unopened.is_empty());
+
+        s.inventory = Inventory::default();
+        s.recover().unwrap();
+        s.note_unopened();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        s.poll();
+        assert!(s.status.running && s.status.device_faults.is_empty());
+        assert_eq!(s.status.clips, [7]);
+        assert_eq!(s.unopened, ["phones"]);
+    }
+
+    /// The last session had two cables and crashed. The playback side of its
+    /// first one is still there.
+    #[cfg(target_os = "linux")]
+    fn leave_a_cable_behind() {
+        use std::env::var;
+        let server = format!("unix:{}/pulse/native", var("XDG_RUNTIME_DIR").unwrap());
+        assert!(server.contains("hypewave-test-"));
+        assert_eq!(var("PULSE_SERVER").unwrap(), server);
+        let left = std::process::Command::new(var("HYPEWAVE_TEST_PACTL").unwrap())
+            .args(["--server", &server, "load-module", "module-null-sink"])
+            .arg("sink_name=hypewave_cable_1_4194304_1_sink")
+            .arg("sink_properties='device.description=\"HYPEWave Cable 1\"'")
+            .output();
+        assert!(left.unwrap().status.success());
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    #[ignore = "connects two real cables, with USBip on Windows or scripts/test-linux-audio.sh on Linux"]
+    fn real_cables_come_and_go_while_the_mixer_plays() {
+        use std::{thread::sleep, time::Duration};
+        #[cfg(target_os = "linux")]
+        leave_a_cable_behind();
+
+        // The soundboard feeds both mixes. Each mix plays to a cable, and a
+        // channel listens to its other side. All of them were saved with IDs
+        // that no longer exist. No process can have this number.
+        let end = |n: usize, side: &str| {
+            device(
+                &format!("pulseaudio:hypewave_cable_{n}_4194304_1_{side}"),
+                &format!("HYPEWave Cable {n}"),
+            )
+        };
+        let mut p = Profile::new(Layout::Board);
+        for n in 1..=2 {
+            p.mixes[n - 1].devices.push(end(n, "sink"));
+            p.add(false);
+            p.channels[n].bus.devices.push(end(n, "source"));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let saved = Workspace {
+            profile: p,
+            cables: 2,
+            ..Default::default()
+        };
+        saved.save(dir.path()).unwrap();
+
+        let mut s = Studio::load(dir.path().into());
+        // Restarting the mixer would end this sound.
+        let tone = |n: usize| [((n % 48) as f32 * std::f32::consts::TAU / 48.).sin() * 0.2; 2];
+        let sound = (0..120 * 48_000).map(tone).collect();
+        s.board_session(|session| session.play(Some((7, sound, false))))
+            .unwrap();
+        let check = |s: &mut Studio, connected: usize| {
+            sleep(Duration::from_millis(500));
+            s.poll();
+            sleep(Duration::from_millis(100));
+            s.poll();
+            assert!(s.status.running);
+            assert_eq!(s.status.clips, [7]);
+            assert_eq!(s.status.device_faults, [""; 0]);
+            assert_eq!(s.warning, "");
+            for (n, peak) in s.status.peaks.channels.iter().enumerate().skip(1) {
+                assert_eq!(peak[0] > 0.05, n <= connected, "Cable {n} of {connected}");
+            }
+            assert_eq!(s.unopened.len(), 4 - 2 * connected);
+        };
+        check(&mut s, 0);
+        let restored = s.restore_cables();
+        s.open_cables(restored);
+        check(&mut s, 2);
+        for n in [1, 2, 0] {
+            s.resize(n).unwrap();
+            assert_eq!(s.w.cables, n);
+            check(&mut s, n);
+        }
+        s.shutdown();
     }
 
     #[test]

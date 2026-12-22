@@ -25,13 +25,14 @@ export PULSE_SERVER="unix:$work/pulse/native" PIPEWIRE_REMOTE="hypewave-test-no-
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$work/no-session-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$work/no-system-bus"
 mkdir -m 700 "$PULSE_RUNTIME_PATH" "$PULSE_STATE_PATH"
 printf '%s\n' 'autospawn = no' > "$PULSE_CLIENTCONFIG"
-cargo_args=(--locked --no-default-features --manifest-path src-tauri/Cargo.toml)
+desktop=(--locked --manifest-path src-tauri/Cargo.toml)
 if [[ ${HYPEWAVE_TEST_RELEASE:-0} == 1 ]]; then
-  cargo_args+=(--release)
+  desktop+=(--release)
 fi
+engine=("${desktop[@]}" --no-default-features)
 if (( $# == 0 )); then
   export HYPEWAVE_TEST_BOARD="$work/Chimes.hypewave"
-  cargo run "${cargo_args[@]}" --example soundboard -- "$HYPEWAVE_TEST_BOARD"
+  cargo run "${engine[@]}" --example soundboard -- "$HYPEWAVE_TEST_BOARD"
 else
   export HYPEWAVE_TEST_BOARD
   HYPEWAVE_TEST_BOARD=$(realpath -e -- "$1")
@@ -52,4 +53,5 @@ if ! "$HYPEWAVE_TEST_PACTL" --server "$PULSE_SERVER" info >/dev/null; then
   cat "$work/daemon.log" >&2
   exit 1
 fi
-cargo test "${cargo_args[@]}" --lib isolated_audio_server -- --ignored --nocapture
+cargo test "${engine[@]}" --lib isolated_audio_server -- --ignored --nocapture
+cargo test "${desktop[@]}" --bin hypewave real_cables -- --ignored --nocapture

@@ -1,21 +1,19 @@
-//! Windows gives a newly connected microphone the communications role unless
-//! someone chose that role by hand, so Discord and similar apps would move
-//! to a silent cable each time cables connect. Save the default devices
-//! before connecting and give back every role a cable took.
+//! Windows can make a newly connected cable a default device, for sound, for
+//! recording or only for calls. Games, browsers and Discord would then move to
+//! a silent cable. Save the default devices before connecting and give back
+//! every role a cable took.
 
 // Method names follow the Windows interface.
 #![allow(non_snake_case)]
 
+use crate::com::Apartment;
 use std::ffi::c_void;
 use wasapi::{DeviceEnumerator, DeviceState, Direction, Role};
 use windows::{
     core::{interface, IUnknown, IUnknown_Vtbl, BOOL, GUID, HRESULT, HSTRING, PCWSTR},
     Win32::{
-        Foundation::RPC_E_CHANGED_MODE,
         Media::Audio::{eCommunications, eConsole, eMultimedia, ERole},
-        System::Com::{
-            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
-        },
+        System::Com::{CoCreateInstance, CLSCTX_ALL},
     },
 };
 
@@ -63,30 +61,6 @@ const ROLES: [(Role, ERole); 3] = [
     (Role::Multimedia, eMultimedia),
     (Role::Communications, eCommunications),
 ];
-
-/// Enter COM for this call. GPUI's thread may already be a single-threaded
-/// apartment: borrow it then, without uninitializing it.
-struct Apartment(bool);
-impl Apartment {
-    fn enter() -> Result<Self, String> {
-        // SAFETY: paired with CoUninitialize in drop when it succeeded.
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if hr == RPC_E_CHANGED_MODE {
-            return Ok(Self(false));
-        }
-        hr.ok().map_err(|e| e.to_string())?;
-        Ok(Self(true))
-    }
-}
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: enter initialized COM on this thread. Every COM
-            // object made inside the apartment has already dropped.
-            unsafe { CoUninitialize() }
-        }
-    }
-}
 
 /// The default device for each direction and role, by endpoint ID.
 pub(crate) struct Saved(Vec<(Direction, Role, ERole, String)>);

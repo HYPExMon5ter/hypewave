@@ -103,7 +103,7 @@ impl Drop for Tap {
 }
 
 impl Source {
-    fn open(id: &str, health: &Health) -> Result<(Self, Endpoint), String> {
+    fn open(id: &str, devices: &Devices, health: &Health) -> Result<(Self, Endpoint), String> {
         let local = Health {
             failed: Default::default(),
             ..health.clone()
@@ -148,7 +148,7 @@ impl Source {
             }
             _ => {
                 endpoint.warning = "Input disconnected. Refresh and choose another input.".into();
-                let (reader, stream) = audio::input(id, &local)?;
+                let (reader, stream) = audio::input(devices, id, &local)?;
                 Self::Device {
                     reader,
                     _stream: stream,
@@ -246,6 +246,7 @@ struct Change {
 impl InputControl {
     pub(super) fn open(
         plan: &Plan,
+        devices: &Devices,
         health: &Health,
         stop: &Arc<AtomicBool>,
     ) -> Result<(Arc<Self>, Inputs), String> {
@@ -303,15 +304,12 @@ impl InputControl {
                 if stop.load(Ordering::Acquire) {
                     return Err("Mixer stopped".into());
                 }
-                let endpoint = match Source::open(id, health) {
+                let endpoint = match Source::open(id, devices, health) {
                     Ok((source, endpoint)) => {
                         sources.push((id.clone(), source));
                         endpoint
                     }
-                    Err(e) => Endpoint {
-                        failed: Arc::new(AtomicBool::new(true)),
-                        warning: format!("Input unavailable. {e}"),
-                    },
+                    Err(e) => Endpoint::unavailable(&e),
                 };
                 spec.sources.insert(id.clone(), endpoint);
             }
@@ -393,10 +391,7 @@ impl InputControl {
         slot: usize,
         auto_scale: bool,
     ) -> Result<crate::plugins::Editor, String> {
-        let _guard = self
-            .changing
-            .try_lock()
-            .map_err(|_| "Another channel change is in progress.")?;
+        let _guard = exclusive(&self.changing).ok_or("Another channel change is in progress.")?;
         if self.stop.load(Ordering::Acquire) {
             return Err("Mixer stopped".into());
         }
@@ -410,10 +405,33 @@ impl InputControl {
     }
 
     pub fn edit(&self, request: ChannelEdit) -> Result<(), String> {
-        let _guard = self
-            .changing
-            .try_lock()
-            .map_err(|_| "Another channel change is in progress.")?;
+        self.change(request, false)
+    }
+
+    /// Open sources that failed, came back or joined the plan, and close
+    /// those that left it. The others and all effects keep running. A source
+    /// that still can't be opened only counts as failed.
+    pub fn recover(&self, inputs: &[Input]) -> Result<(), String> {
+        for (index, input) in inputs.iter().enumerate() {
+            let settled = {
+                let layout = self.layout.lock().unwrap();
+                let spec = layout.channels.get(index).ok_or("Unknown channel.")?;
+                let works = |id| {
+                    let endpoint: Option<&Endpoint> = spec.sources.get(id);
+                    endpoint.is_some_and(|e| !e.failed.load(Ordering::Acquire))
+                };
+                spec.sources.len() == input.sources.len() && input.sources.iter().all(works)
+            };
+            if !settled {
+                let sources = input.sources.clone();
+                self.change(ChannelEdit::Sources { index, sources }, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn change(&self, request: ChannelEdit, lenient: bool) -> Result<(), String> {
+        let _guard = exclusive(&self.changing).ok_or("Another channel change is in progress.")?;
         if self.stop.load(Ordering::Acquire) {
             return Err("Mixer stopped".into());
         }
@@ -459,6 +477,7 @@ impl InputControl {
                 let mut previous = std::mem::take(&mut spec.sources);
                 let mut keep = HashSet::new();
                 let mut next = Vec::with_capacity(sources.len());
+                let devices = Devices::default();
                 for id in sources {
                     if self.stop.load(Ordering::Acquire) {
                         return Err("Mixer stopped".into());
@@ -468,11 +487,14 @@ impl InputControl {
                             keep.insert(id.clone());
                             existing
                         }
-                        _ => {
-                            let (source, endpoint) = Source::open(&id, &self.health)?;
-                            next.push((id.clone(), source));
-                            endpoint
-                        }
+                        _ => match Source::open(&id, &devices, &self.health) {
+                            Ok((source, endpoint)) => {
+                                next.push((id.clone(), source));
+                                endpoint
+                            }
+                            Err(e) if lenient => Endpoint::unavailable(&e),
+                            Err(e) => return Err(e),
+                        },
                     };
                     spec.sources.insert(id, endpoint);
                 }

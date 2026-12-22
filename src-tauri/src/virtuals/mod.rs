@@ -68,9 +68,9 @@ impl Cables {
     }
 }
 
-/// The system's default devices, saved before cables connect. Windows gives
-/// a newly connected microphone the communications role unless someone chose
-/// that role by hand. Restore once the cables are listed.
+/// The system's default devices, saved before cables connect. Windows can
+/// make a newly connected cable a default device. Restore while the cables
+/// appear and once they are listed.
 pub struct Defaults {
     #[cfg(windows)]
     saved: windows::defaults::Saved,

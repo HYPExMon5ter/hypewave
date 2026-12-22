@@ -1,10 +1,10 @@
-use crate::audio::{self, Feed, Health, Reader};
+use crate::audio::{self, Devices, Feed, Health, Reader};
 use crate::dsp::{Block, Frame, Levels, Mixer, Peaks, FRAMES, RATE, SILENCE};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc, Mutex,
+    mpsc, Arc, Mutex, MutexGuard,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -86,6 +86,22 @@ struct Endpoint {
     failed: Arc<AtomicBool>,
     warning: String,
 }
+impl Endpoint {
+    fn unavailable(error: &str) -> Self {
+        Self {
+            failed: Arc::new(AtomicBool::new(true)),
+            warning: format!("Input unavailable. {error}"),
+        }
+    }
+}
+
+/// Allow one change at a time. A change that panicked never reached the
+/// mixer, so it must not keep out the next one.
+fn exclusive(changing: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
+    changing.clear_poison();
+    changing.try_lock().ok()
+}
+
 #[cfg(test)]
 fn endpoint(list: &mut Vec<Endpoint>, health: &Health, warning: String) -> Health {
     let local = Health {
@@ -263,10 +279,12 @@ impl Graph {
         plan: &Plan,
         stop: &Arc<AtomicBool>,
         health: Health,
-        devices: &BTreeMap<String, crate::dsp::Level>,
+        levels: &BTreeMap<String, crate::dsp::Level>,
     ) -> Result<(Self, Arc<InputControl>, Arc<OutputControl>), String> {
-        let (input_control, inputs) = InputControl::open(plan, &health, stop)?;
-        let (output_control, outputs) = OutputControl::open(&plan.outputs, &health, stop, devices)?;
+        let devices = Devices::default();
+        let (input_control, inputs) = InputControl::open(plan, &devices, &health, stop)?;
+        let (output_control, outputs) =
+            OutputControl::open(&plan.outputs, &devices, &health, stop, levels)?;
         Ok((
             Self {
                 health,
@@ -586,6 +604,49 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         let s = session.status();
         assert!(s.running && s.device_faults.is_empty() && s.plugin_faults == [None]);
+    }
+    #[test]
+    fn changes_go_on_after_one_panicked() {
+        let changing = Mutex::new(());
+        let first = exclusive(&changing);
+        assert!(first.is_some() && exclusive(&changing).is_none());
+        drop(first);
+        let failed = thread::scope(|s| {
+            let change = s.spawn(|| {
+                let _changing = exclusive(&changing);
+                std::panic::resume_unwind(Box::new("Lost a device"));
+            });
+            change.join().is_err()
+        });
+        assert!(failed && changing.is_poisoned());
+        assert!(exclusive(&changing).is_some());
+    }
+    #[test]
+    fn recovery_leaves_everything_that_works_running() {
+        let mut p = plan("board");
+        p.inputs[0].sources.push("lost-mic".into());
+        p.outputs[0].push("lost-phones".into());
+        let s = Session::start(p.clone()).unwrap();
+        s.play(Some((7, vec![[0.2; 2]; 96_000].into(), false)))
+            .unwrap();
+        let (inputs, outputs) = (s.input_control().unwrap(), s.output_control().unwrap());
+        let recover = |plan: &Plan| {
+            outputs.recover(&plan.outputs, &BTreeMap::new()).unwrap();
+            inputs.recover(&plan.inputs).unwrap();
+            thread::sleep(Duration::from_millis(80));
+            s.status()
+        };
+        // Both are still missing.
+        let status = recover(&p);
+        assert_eq!(status.device_faults.len(), 2);
+        assert_eq!(status.clips, [7]);
+        // They leave the plan, and another source joins it.
+        p.outputs[0].clear();
+        p.inputs[0].sources = vec!["board".into(), "tone".into()];
+        let status = recover(&p);
+        assert!(status.running && status.device_faults.is_empty());
+        assert_eq!(status.clips, [7]);
+        assert!(status.peaks.mixes[0][0] > 0.23);
     }
     #[test]
     fn rapid_restart_and_fader_bursts_converge_to_last_route() {

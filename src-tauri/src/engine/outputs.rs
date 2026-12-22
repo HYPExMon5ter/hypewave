@@ -77,6 +77,7 @@ pub struct OutputControl {
 impl OutputControl {
     pub(super) fn open(
         outputs: &[Vec<String>],
+        devices: &Devices,
         health: &Health,
         stop: &Arc<AtomicBool>,
         levels: &BTreeMap<String, Level>,
@@ -94,15 +95,18 @@ impl OutputControl {
             next: active,
             routes,
             ..
-        } = control.prepare(outputs, true, levels)?;
+        } = control.prepare(outputs, devices, true, levels)?;
         *control.current.lock().unwrap() = routes;
         Ok((Arc::new(control), Outputs { active, receive }))
     }
 
+    /// Open the outputs that aren't playing yet. When `lenient`, one that
+    /// can't be opened only counts as failed.
     fn prepare(
         &self,
         outputs: &[Vec<String>],
-        opening: bool,
+        devices: &Devices,
+        lenient: bool,
         levels: &BTreeMap<String, Level>,
     ) -> Result<Prepared, String> {
         validate(outputs, self.mixes)?;
@@ -110,8 +114,8 @@ impl OutputControl {
         let mut next = Vec::with_capacity(LIMIT);
         let mut keep = HashMap::new();
         let mut routes = Routes::new();
-        for (mix, devices) in outputs.iter().enumerate() {
-            for id in devices {
+        for (mix, ids) in outputs.iter().enumerate() {
+            for id in ids {
                 if self.stop.load(Ordering::Acquire) {
                     return Err("Mixer stopped".into());
                 }
@@ -128,7 +132,7 @@ impl OutputControl {
                         failed: Default::default(),
                         ..self.health.clone()
                     };
-                    match audio::output(id, &local) {
+                    match audio::output(devices, id, &local) {
                         Ok((feed, stream)) => next.push(Writer {
                             id: id.clone(),
                             mix,
@@ -137,7 +141,7 @@ impl OutputControl {
                             applied: gain,
                             _stream: Some(stream),
                         }),
-                        Err(_) if opening => local.failed.store(true, Ordering::Release),
+                        Err(_) if lenient => local.failed.store(true, Ordering::Release),
                         Err(e) => {
                             return Err(format!("Cannot open output for mix {}. {e}", mix + 1))
                         }
@@ -166,14 +170,30 @@ impl OutputControl {
         outputs: Vec<Vec<String>>,
         levels: &BTreeMap<String, Level>,
     ) -> Result<(), String> {
-        let _changing = self
-            .changing
-            .try_lock()
-            .map_err(|_| "An output change is already in progress.")?;
-        let Prepared { next, keep, routes } = self.prepare(&outputs, false, levels)?;
-        if self.stop.load(Ordering::Acquire)
-            || routes.values().any(|r| r.failed.load(Ordering::Acquire))
-        {
+        self.change(&outputs, false, levels)
+    }
+    /// Open outputs that failed, came back or joined the plan, and close
+    /// those that left it. The others keep playing. An output that still
+    /// can't be opened only counts as failed.
+    pub fn recover(
+        &self,
+        outputs: &[Vec<String>],
+        levels: &BTreeMap<String, Level>,
+    ) -> Result<(), String> {
+        self.change(outputs, true, levels)
+    }
+    fn change(
+        &self,
+        outputs: &[Vec<String>],
+        lenient: bool,
+        levels: &BTreeMap<String, Level>,
+    ) -> Result<(), String> {
+        let _changing =
+            exclusive(&self.changing).ok_or("An output change is already in progress.")?;
+        let Prepared { next, keep, routes } =
+            self.prepare(outputs, &Devices::default(), lenient, levels)?;
+        let failed = |r: &Route| r.failed.load(Ordering::Acquire);
+        if self.stop.load(Ordering::Acquire) || !lenient && routes.values().any(failed) {
             return Err("The mixer or a selected output is unavailable. Refresh devices.".into());
         }
         let (confirmed, confirmation) = mpsc::sync_channel(1);
@@ -197,10 +217,7 @@ impl OutputControl {
     /// Publish a new target without opening a device or touching its queue.
     pub fn level(&self, id: &str, level: Level) -> Result<(), String> {
         let gain = trim(level)?;
-        let _changing = self
-            .changing
-            .try_lock()
-            .map_err(|_| "Outputs are switching.")?;
+        let _changing = exclusive(&self.changing).ok_or("Outputs are switching.")?;
         let routes = self
             .current
             .lock()
@@ -306,8 +323,14 @@ mod tests {
     fn endpoint_gain_smooths_independently_without_new_streams() {
         let health = Health::default();
         let stop = Arc::new(AtomicBool::new(false));
-        let (control, mut ports) =
-            OutputControl::open(&[vec![]], &health, &stop, &BTreeMap::new()).unwrap();
+        let (control, mut ports) = OutputControl::open(
+            &[vec![]],
+            &Devices::default(),
+            &health,
+            &stop,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let (feed, mut phones) = audio::pipe(RATE, RATE, &health);
         ports.attach_test(0, feed);
         let (feed, mut stream) = audio::pipe(RATE, RATE, &health);
@@ -359,8 +382,14 @@ mod tests {
     fn a_live_change_is_confirmed_only_at_the_boundary_and_keeps_other_outputs() {
         let health = Health::default();
         let stop = Arc::new(AtomicBool::new(false));
-        let (control, mut ports) =
-            OutputControl::open(&[vec![], vec![]], &health, &stop, &BTreeMap::new()).unwrap();
+        let (control, mut ports) = OutputControl::open(
+            &[vec![], vec![]],
+            &Devices::default(),
+            &health,
+            &stop,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let mut receivers = Vec::new();
         for i in 0..3 {
             let (feed, rx) = audio::pipe(RATE, RATE, &health);

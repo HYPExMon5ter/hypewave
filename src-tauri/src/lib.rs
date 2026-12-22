@@ -4,6 +4,8 @@ pub mod archive;
 pub mod audio;
 mod automatic;
 pub mod board;
+#[cfg(windows)]
+mod com;
 pub mod dsp;
 pub mod engine;
 pub mod library;

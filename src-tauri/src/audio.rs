@@ -4,125 +4,20 @@ use crate::{
     dsp::{Frame, FRAMES, RATE},
     realtime::raise_callback_thread,
     resample::{self, SHORTEST},
-    Device,
 };
 use cpal::{
-    traits::{DeviceTrait, HostTrait, StreamTrait},
+    traits::{DeviceTrait, StreamTrait},
     FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
-use serde::Serialize;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
 
-#[derive(Serialize, Default, Clone)]
-pub struct Inventory {
-    pub inputs: Vec<Device>,
-    pub outputs: Vec<Device>,
-    pub apps: Vec<Device>,
-    pub warnings: Vec<String>,
-}
-
-fn device_key(device: &cpal::Device) -> Option<String> {
-    device.id().ok().map(|i| i.to_string())
-}
-
-pub fn inventory() -> Inventory {
-    let mut devices = hardware();
-    devices.apps = crate::apps::list().unwrap_or_else(|e| {
-        devices.warnings.push(format!("App audio unavailable: {e}"));
-        Vec::new()
-    });
-    devices
-}
-
-/// Endpoint checks must not enumerate processes or poll app sessions.
-pub fn hardware() -> Inventory {
-    let host = cpal::default_host();
-    let mut warnings = Vec::new();
-    let mut inputs = Vec::new();
-    let mut outputs = Vec::new();
-    let default_in = host.default_input_device().as_ref().and_then(device_key);
-    let default_out = host.default_output_device().as_ref().and_then(device_key);
-    match host.devices() {
-        Ok(devices) => {
-            for d in devices {
-                let (Some(id), Ok(desc)) = (device_key(&d), d.description()) else {
-                    continue;
-                };
-                let mut name = desc.name().to_string();
-                let (mut input, mut output) = (d.supports_input(), d.supports_output());
-                if let Some((label, record, play)) = cable_endpoint(&id) {
-                    name = label;
-                    input &= record;
-                    output &= play;
-                }
-                if input {
-                    inputs.push(Device {
-                        default: default_in.as_ref() == Some(&id),
-                        name: name.clone(),
-                        id: id.clone(),
-                        game: false,
-                    });
-                }
-                if output {
-                    outputs.push(Device {
-                        default: default_out.as_ref() == Some(&id),
-                        name,
-                        id,
-                        game: false,
-                    });
-                }
-            }
-        }
-        Err(e) => warnings.push(format!("Audio devices unavailable: {e}")),
-    }
-    for list in [&mut inputs, &mut outputs] {
-        list.sort_by_key(|d| (!d.default, d.name.to_lowercase()));
-    }
-    Inventory {
-        inputs,
-        outputs,
-        apps: Vec::new(),
-        warnings,
-    }
-}
-
-// PipeWire also enumerates a sink's monitor and the remap module's internal
-// stream as inputs. All three can have the same label and arbitrary ordering.
-// Only present the named source and playback sink for our own cable format.
-fn cable_endpoint(id: &str) -> Option<(String, bool, bool)> {
-    let (host, node) = id.split_once(':')?;
-    if !matches!(host, "pipewire" | "pulseaudio") {
-        return None;
-    }
-    let internal = node.starts_with("input.");
-    let node = node.strip_prefix("input.").unwrap_or(node);
-    let mut fields = node.strip_prefix("hypewave_cable_")?.split('_');
-    let number = fields.next()?.parse::<usize>().ok()?;
-    fields.next()?.parse::<u32>().ok()?;
-    fields.next()?.parse::<u128>().ok()?;
-    let kind = fields.next()?;
-    if fields.next().is_some() || !matches!(kind, "source" | "sink" | "sink.monitor") {
-        return None;
-    }
-    Some((
-        format!("HYPEWave Cable {number}"),
-        !internal && kind == "source",
-        !internal && kind == "sink",
-    ))
-}
-
-pub fn resolve(id: &str) -> Result<cpal::Device, String> {
-    let key = id
-        .parse::<cpal::DeviceId>()
-        .map_err(|_| "Invalid audio device ID")?;
-    cpal::default_host()
-        .device_by_id(&key)
-        .ok_or("Device disconnected. Refresh devices and select it again.".into())
-}
+mod devices;
+use devices::cable_endpoint;
+pub use devices::{hardware, inventory, Devices, Inventory, Watch};
 
 #[derive(Clone, Default)]
 pub struct Health {
@@ -379,8 +274,8 @@ fn capture_pipe(id: &str, rate: u32, health: &Health) -> (Feed, Reader) {
     (feed, reader)
 }
 
-pub fn input(id: &str, health: &Health) -> Result<(Reader, Stream), String> {
-    let device = resolve(id)?;
+pub fn input(devices: &Devices, id: &str, health: &Health) -> Result<(Reader, Stream), String> {
+    let device = devices.find(id)?;
     let cfg = device.default_input_config().map_err(|e| e.to_string())?;
     let (feed, reader) = capture_pipe(id, cfg.sample_rate(), health);
     let stream = dispatch!(cfg, open_input, &device, feed, health.clone());
@@ -421,8 +316,8 @@ where
     )
 }
 
-pub fn output(id: &str, health: &Health) -> Result<(Feed, Stream), String> {
-    let device = resolve(id)?;
+pub fn output(devices: &Devices, id: &str, health: &Health) -> Result<(Feed, Stream), String> {
+    let device = devices.find(id)?;
     let cfg = device.default_output_config().map_err(|e| e.to_string())?;
     let (feed, reader) = pipe(RATE, cfg.sample_rate(), health);
     let stream = dispatch!(cfg, open_output, &device, reader, health.clone());

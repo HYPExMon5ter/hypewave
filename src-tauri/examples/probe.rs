@@ -1,6 +1,6 @@
 //! Opt-in smoke test. Only ever captures the renderer started by this process.
 //! The default mode is offline. Use --own-process to exercise real app capture.
-use hypewave::audio::{self, Health};
+use hypewave::audio::{self, Devices, Health};
 use hypewave::dsp::{Level, Levels, Mixer, Strip, FRAMES, RATE};
 use hypewave::engine::{Input, Plan, Session};
 use std::{
@@ -98,7 +98,7 @@ fn render() -> Result<(), String> {
         .default_output_device()
         .ok_or("No default output")?;
     let id = d.id().map_err(|e| e.to_string())?.to_string();
-    let (mut feed, _stream) = audio::output(&id, &Health::default())?;
+    let (mut feed, _stream) = audio::output(&Devices::default(), &id, &Health::default())?;
     let mut phase = 0f32;
     let end = Instant::now() + Duration::from_secs(15);
     let mut next = Instant::now();

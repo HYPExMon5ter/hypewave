@@ -57,7 +57,7 @@ fn play(
     cancel: &AtomicBool,
 ) -> Result<()> {
     let health = audio::Health::default();
-    let (mut feed, _stream) = audio::output(&id, &health)?;
+    let (mut feed, _stream) = audio::output(&audio::Devices::default(), &id, &health)?;
     let mut due = Instant::now();
     for block in blocks {
         if cancel.load(Ordering::Acquire) {

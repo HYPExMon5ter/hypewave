@@ -58,75 +58,132 @@ impl Retries {
     fn opened(&mut self, id: &str) {
         self.0.retain(|(held, ..)| held != id)
     }
+    /// Whether an output priority is due for another try.
+    fn due(&self, now: Instant) -> bool {
+        let priority =
+            |(held, due, _): &(String, Instant, Duration)| held != FAILED_DEVICES && now >= *due;
+        self.0.iter().any(priority)
+    }
+    /// The right output is playing. Forget priorities that needn't wait.
+    fn settle(&mut self, now: Instant) {
+        self.0
+            .retain(|(held, due, _)| held == FAILED_DEVICES || now < *due)
+    }
 }
 
-/// Pseudo-ID for retrying devices that are listed but failed.
+/// Pseudo-ID for reopening devices that are listed but failed.
 const FAILED_DEVICES: &str = "\0failed devices";
 
+/// When to look at the audio devices again.
+pub struct Lookout {
+    changed: bool,
+    looking: bool,
+    due: Instant,
+}
+impl Default for Lookout {
+    fn default() -> Self {
+        Self {
+            changed: false,
+            looking: false,
+            due: Instant::now() + Self::PAUSE,
+        }
+    }
+}
+impl Lookout {
+    /// Connecting a headset reports several changes in quick succession.
+    const SETTLE: Duration = Duration::from_millis(400);
+    const PAUSE: Duration = Duration::from_secs(3);
+
+    /// Whether to look now, because something changed or is worth a retry.
+    /// `notice` is whether the system reported a change since the last call.
+    /// Look regularly if it doesn't report them.
+    fn ready(&mut self, notice: Option<bool>, retry: bool, now: Instant) -> bool {
+        if notice == Some(true) && !self.changed {
+            self.changed = true;
+            self.due = now + Self::SETTLE;
+        }
+        let wanted = self.changed || retry || notice.is_none();
+        wanted && !self.looking && now >= self.due
+    }
+    fn begin(&mut self, now: Instant) {
+        self.looking = true;
+        self.changed = false;
+        self.due = now + Self::PAUSE;
+    }
+    /// Look again later if the mixer had no time for the result.
+    fn end(&mut self, used: bool) {
+        self.looking = false;
+        self.changed |= !used;
+    }
+}
+
 impl Mixer {
-    /// Watch the device list while Smart Switch is on, or while a device the
-    /// mixer uses is missing or failed. Reopen audio when such a device comes
-    /// back, and follow the output priorities.
+    pub fn accepts_devices(&self) -> bool {
+        self.busy.is_empty()
+            && self.editing.is_none()
+            && !self.check.recording()
+            && !self.s.simulated
+    }
+    fn audio_failed(&self) -> bool {
+        !self.s.status.device_faults.is_empty() || self.s.status.fault.is_some()
+    }
+    /// Keep up with devices as they come, go and fail.
     pub fn devices_tick(&mut self, cx: &mut Cx) {
-        let idle = |v: &Self| v.busy.is_empty() && v.editing.is_none() && !v.check.recording();
-        let switching = |v: &Self| v.s.p().smart_switch_enabled && !v.s.p().smart_switch.is_empty();
+        let now = Instant::now();
         // Forget earlier failures only once audio has stayed healthy past the
         // current pause. A device that fails again soon after reopening keeps
-        // its growing pause instead of being retried every scan.
-        if self.s.status.device_faults.is_empty()
-            && self.output_retries.ready(FAILED_DEVICES, Instant::now())
-        {
+        // its growing pause instead of being retried every time.
+        let rested = self.output_retries.ready(FAILED_DEVICES, now);
+        if rested && !self.audio_failed() {
             self.output_retries.opened(FAILED_DEVICES);
         }
-        let recovering = |v: &Self| {
-            !v.s.simulated && (!v.s.status.device_faults.is_empty() || !v.s.unopened.is_empty())
-        };
-        if !idle(self)
-            || !(switching(self) || recovering(self))
-            || self.output_scan
-            || Instant::now() < self.outputs_due
+        let notice = self.watch.as_ref().map(hypewave::audio::Watch::changed);
+        let retry = rested && self.audio_failed() || self.output_retries.due(now);
+        if !self.lookout.ready(notice, retry, now)
+            || !self.accepts_devices()
+            // They are opened together once all of them are there.
+            || self.connecting_cables()
         {
             return;
         }
-        self.output_scan = true;
-        let scan = cx.background_spawn(async { hypewave::audio::hardware() });
+        self.lookout.begin(now);
+        let scan = background(cx, || Ok(hypewave::audio::hardware()));
         cx.spawn(async move |this, cx| {
-            let result = scan.await;
+            let listed = scan.await.ok().filter(|found| found.warnings.is_empty());
             let _ = this.update(cx, |v, cx| {
-                v.output_scan = false;
-                v.outputs_due = Instant::now() + Duration::from_secs(3);
-                if !result.warnings.is_empty() || !idle(v) || v.drag.is_some() {
-                    return;
+                let listed = listed.filter(|_| v.accepts_devices() && v.drag.is_none());
+                v.lookout.end(listed.is_some());
+                if let Some(listed) = listed {
+                    v.follow_devices(listed, cx)
                 }
-                if recovering(v) {
-                    let returned = v.s.returned(&result);
-                    // A device can also fail and return between two scans.
-                    // Reopening cannot help one that another app holds, so
-                    // retry those with a growing pause.
-                    let now = Instant::now();
-                    let retry = !v.s.status.device_faults.is_empty()
-                        && v.output_retries.ready(FAILED_DEVICES, now);
-                    if returned || retry {
-                        if !returned {
-                            v.output_retries.started(FAILED_DEVICES, now);
-                        }
-                        v.refresh(cx);
-                        return;
-                    }
-                }
-                if !switching(v) {
-                    return;
-                }
-                if v.s.inventory.outputs != result.outputs {
-                    v.s.inventory.outputs = result.outputs;
-                    // A device that just arrived deserves a fresh try.
-                    v.output_retries = Retries::default();
-                    cx.notify();
-                }
-                v.follow_priorities(cx);
             });
         })
         .detach()
+    }
+    /// Show the devices now connected, reopen one that came back or failed,
+    /// and follow the output priorities.
+    fn follow_devices(&mut self, listed: hypewave::audio::Inventory, cx: &mut Cx) {
+        let known = &mut self.s.inventory;
+        if known.inputs != listed.inputs || known.outputs != listed.outputs {
+            known.inputs = listed.inputs;
+            known.outputs = listed.outputs;
+            // A device that just arrived deserves a fresh try.
+            self.output_retries = Retries::default();
+            self.refresh_stream_choices();
+            cx.notify();
+        }
+        // A device can also fail and return between two looks. Reopening
+        // cannot help one that another app holds, so its pause grows.
+        let now = Instant::now();
+        let retry = self.audio_failed() && self.output_retries.ready(FAILED_DEVICES, now);
+        if retry {
+            self.output_retries.started(FAILED_DEVICES, now);
+        }
+        if retry || self.s.returned(&self.s.inventory) {
+            self.refresh(cx)
+        } else if self.s.p().smart_switch_enabled && !self.s.p().smart_switch.is_empty() {
+            self.follow_priorities(cx)
+        }
     }
     fn follow_priorities(&mut self, cx: &mut Cx) {
         let now = Instant::now();
@@ -142,6 +199,7 @@ impl Mixer {
             None => current.is_some_and(|id| !available(&self.s.inventory, id, true)),
         };
         if !change {
+            self.output_retries.settle(now);
             return;
         }
         let mut next = p.clone();
@@ -480,6 +538,59 @@ mod tests {
         assert_eq!(pick(&retries, later + Retries::FIRST), "free");
         retries.opened("held");
         assert_eq!(pick(&retries, later), "held");
+    }
+
+    #[test]
+    fn a_retry_is_due_once_and_forgotten_when_nothing_needs_it() {
+        let mut retries = Retries::default();
+        let now = Instant::now();
+        retries.started(FAILED_DEVICES, now);
+        assert!(!retries.due(now + Retries::LONGEST));
+        retries.started("held", now);
+        assert!(!retries.due(now));
+        let later = now + Retries::FIRST;
+        assert!(retries.due(later));
+        retries.settle(now);
+        assert!(retries.due(later));
+        retries.settle(later);
+        assert!(!retries.due(later) && !retries.ready(FAILED_DEVICES, now));
+    }
+
+    #[test]
+    fn devices_are_looked_at_after_a_change_or_for_a_retry() {
+        let moment = Duration::from_millis(1);
+        let mut lookout = Lookout::default();
+        let now = Instant::now() + Lookout::PAUSE;
+        assert!(!lookout.ready(Some(false), false, now));
+        // Changes in quick succession are worth one look.
+        assert!(!lookout.ready(Some(true), false, now));
+        let now = now + Lookout::SETTLE;
+        assert!(!lookout.ready(Some(true), false, now - moment));
+        assert!(lookout.ready(Some(false), false, now));
+        lookout.begin(now);
+        // One that arrives meanwhile is worth another, but not a second at once.
+        assert!(!lookout.ready(Some(true), false, now));
+        let now = now + Lookout::SETTLE;
+        assert!(!lookout.ready(Some(false), false, now));
+        lookout.end(true);
+        assert!(lookout.ready(Some(false), false, now));
+        lookout.begin(now);
+        lookout.end(true);
+        let next = now + Lookout::PAUSE;
+        assert!(!lookout.ready(Some(false), false, next));
+        // Retries keep a distance.
+        assert!(!lookout.ready(Some(false), true, next - moment));
+        assert!(lookout.ready(Some(false), true, next));
+        // So does a look the mixer had no time for.
+        lookout.begin(now);
+        lookout.end(false);
+        assert!(!lookout.ready(Some(false), false, next - moment));
+        assert!(lookout.ready(Some(false), false, next));
+        // Without reports, look regularly.
+        lookout.begin(now);
+        lookout.end(true);
+        assert!(!lookout.ready(None, false, next - moment));
+        assert!(lookout.ready(None, false, next));
     }
 
     #[test]

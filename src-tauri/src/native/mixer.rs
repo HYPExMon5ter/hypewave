@@ -4,7 +4,7 @@ mod flow;
 mod quick;
 mod switching;
 pub(super) use flow::Trace;
-pub(super) use switching::Retries;
+pub(super) use switching::{Lookout, Retries};
 
 impl Render for Mixer {
     fn render(&mut self, w: &mut Window, _: &mut Cx) -> impl IntoElement {
@@ -53,6 +53,7 @@ impl Mixer {
                 "sans-serif"
             })
             .on_key_down(cx.listener(Self::keyboard))
+            .capture_any_mouse_down(cx.listener(|v, _, _, _| v.used = true))
             .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.drag = None))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, _| v.drag = None));
         // A modal sheet occludes the root hitbox. Track only active drags
@@ -506,7 +507,10 @@ impl Mixer {
         if let Some(warning) = s.p().music_warning() {
             return Some(warning);
         }
-        let offline = s.p().offline(&s.inventory);
+        let mut offline = s.p().offline(&s.inventory);
+        if self.connecting_cables() {
+            offline.retain(|name| broadcast::native_cable(name).is_none())
+        }
         (!offline.is_empty()).then(|| format!("Offline · {}", offline.join(", ")))
     }
     fn footer(&self, cx: &Cx) -> Div {
@@ -540,6 +544,8 @@ impl Mixer {
             })))
             .child(txt(if !self.busy.is_empty() {
                 self.busy.clone()
+            } else if self.connecting_cables() {
+                "Connecting virtual cables…".into()
             } else if status.running {
                 "Mixing".into()
             } else {
