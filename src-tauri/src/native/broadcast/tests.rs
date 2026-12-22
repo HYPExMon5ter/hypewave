@@ -13,7 +13,7 @@ fn cables(count: usize) -> Inventory {
         ));
         inv.inputs.push(device(
             &format!("wasapi:in-{n}"),
-            &format!("Microphone (HYPEWave Cable {n})"),
+            &format!("Line (HYPEWave Cable {n})"),
         ));
     }
     inv

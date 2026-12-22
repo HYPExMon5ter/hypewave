@@ -19,7 +19,7 @@ Open **Stream & record** in the sidebar. Pick the app you use, then choose what 
 | **Two cables** | You need two independent mixes in the same app, or want to keep HYPEWave mic effects on a separate voice track. | Add one input per cable. Use the track numbers, labels or bus letters on the Connect page. |
 | **No cable** | You want to start immediately using the app's own sound controls. | Add your mic and apps directly. This bypasses HYPEWave mixing and effects. Separating music from game audio requires separate sources in the other app. |
 
-**Which end do I choose?** HYPEWave sends to the playback end, such as **Speakers (HYPEWave Cable 1)**. The other app listens to **Microphone (HYPEWave Cable 1)**. With VB-CABLE, HYPEWave sends to **CABLE Input** and the other app listens to **CABLE Output**. Seeing the same name at both ends is normal on some systems.
+**Which end do I choose?** HYPEWave sends to the playback end, such as **Speakers (HYPEWave Cable 1)**. The other app listens to **Line (HYPEWave Cable 1)**. With VB-CABLE, HYPEWave sends to **CABLE Input** and the other app listens to **CABLE Output**. Seeing the same name at both ends is normal on some systems.
 
 ![Two independent routes with the playback and recording device names, channel selections and a review button.](stream-audio.png)
 

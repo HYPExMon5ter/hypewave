@@ -351,7 +351,7 @@ impl Mixer {
             for n in 1..=2 {
                 self.s.inventory.inputs.push(device(
                     &format!("wasapi:input{n}"),
-                    &format!("Microphone (HYPEWave Cable {n})"),
+                    &format!("Line (HYPEWave Cable {n})"),
                 ));
                 self.s.inventory.outputs.push(device(
                     &format!("output{n}"),

@@ -5,7 +5,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use usbip_audio::uac2::{Uac2Config, Uac2Device, Uac2Streams};
-use usbip_audio::{usbip_exe, MonotonicClock, Server};
+use usbip_audio::{
+    usbip_exe, IsoEndpoint, IsoTiming, MonotonicClock, Server, Setup, Speed, UsbDevice,
+};
 use winreg::{enums::*, RegKey};
 
 pub(super) mod defaults;
@@ -147,6 +149,68 @@ impl Uac2Streams for Loopback {
     }
 }
 
+/// A cable whose recording end is a line input. The library calls that end a
+/// microphone, and Windows 11 runs Voice Clarity on every microphone, which
+/// takes the music and game sound out as background noise.
+struct LineIn(Uac2Device<Loopback>);
+
+impl UsbDevice for LineIn {
+    fn configuration_descriptor(&self) -> Vec<u8> {
+        const MICROPHONE: [u8; 2] = 0x0201_u16.to_le_bytes();
+        const LINE_CONNECTOR: [u8; 2] = 0x0603_u16.to_le_bytes();
+        let mut bytes = self.0.configuration_descriptor();
+        let mut rest = bytes.as_mut_slice();
+        // Every descriptor starts with its length. An input terminal's type
+        // follows its ID.
+        while let Some(&length) = rest.first() {
+            let (descriptor, next) = rest.split_at_mut(length.into());
+            if let [17, 0x24, 0x02, _, a, b, ..] = descriptor {
+                if [*a, *b] == MICROPHONE {
+                    [*a, *b] = LINE_CONNECTOR;
+                }
+            }
+            rest = next;
+        }
+        bytes
+    }
+
+    fn control(&self, setup: Setup, data: &[u8]) -> Result<Vec<u8>, i32> {
+        const READ_CONFIGURATION: (u8, u8, u16) = (0x80, 6, 0x0200);
+        if (setup.request_type, setup.request, setup.value) == READ_CONFIGURATION {
+            let mut bytes = self.configuration_descriptor();
+            bytes.truncate(setup.length.into());
+            return Ok(bytes);
+        }
+        self.0.control(setup, data)
+    }
+
+    fn speed(&self) -> Speed {
+        self.0.speed()
+    }
+
+    fn device_descriptor(&self) -> Vec<u8> {
+        self.0.device_descriptor()
+    }
+
+    fn iso_endpoint(&self, address: u8) -> Option<IsoEndpoint> {
+        self.0.iso_endpoint(address)
+    }
+
+    fn iso_out(&self, address: u8, timing: IsoTiming, packets: &[&[u8]]) {
+        self.0.iso_out(address, timing, packets)
+    }
+
+    fn iso_in(
+        &self,
+        address: u8,
+        timing: IsoTiming,
+        capacity: &[usize],
+        data: &mut Vec<u8>,
+    ) -> Vec<usize> {
+        self.0.iso_in(address, timing, capacity, data)
+    }
+}
+
 /// Whether a USB device name is one of ours, as `descriptor` names it.
 fn is_cable(name: &str) -> bool {
     name.strip_prefix("HYPEWave Cable ")
@@ -197,7 +261,7 @@ pub(super) struct Cable {
 impl Cable {
     pub(super) fn open(number: usize, first: Option<&Self>) -> Result<Self, String> {
         let client = client()?.ok_or("Open Virtual devices to install usbip-win2 first.")?;
-        let device = Uac2Device::new(descriptor(number)?, Loopback::new())?;
+        let device = LineIn(Uac2Device::new(descriptor(number)?, Loopback::new())?);
         let server = match first {
             Some(existing) => Arc::clone(&existing.server),
             None => Arc::new(
@@ -290,6 +354,35 @@ mod tests {
     }
 
     #[test]
+    fn records_through_a_line_input_with_everything_else_unchanged() {
+        let cable = LineIn(Uac2Device::new(descriptor(1).unwrap(), Loopback::new()).unwrap());
+        let (plain, bytes) = (
+            cable.0.configuration_descriptor(),
+            cable.configuration_descriptor(),
+        );
+        // USB streaming feeds the speakers, and the line input is recorded.
+        let inputs = bytes.windows(6).filter(|w| w[..3] == [17, 0x24, 0x02]);
+        let kinds: Vec<_> = inputs.map(|w| u16::from_le_bytes([w[4], w[5]])).collect();
+        assert_eq!(kinds, [0x0101, 0x0603]);
+        assert_eq!(plain.len(), bytes.len());
+        assert_eq!(plain.iter().zip(&bytes).filter(|(a, b)| a != b).count(), 2);
+
+        // Windows reads the start to learn the full length, then all of it.
+        let read = |length| {
+            let setup = Setup {
+                request_type: 0x80,
+                request: 6,
+                value: 0x0200,
+                index: 0,
+                length,
+            };
+            cable.control(setup, &[]).unwrap()
+        };
+        assert_eq!(read(9), bytes[..9]);
+        assert_eq!(read(u16::MAX), bytes);
+    }
+
+    #[test]
     fn same_clock_stereo_isolated_until_wrap_with_silence_on_gaps() {
         let first = Loopback::new();
         let other = Loopback::new();
@@ -323,7 +416,7 @@ mod tests {
         let named = descriptor(3).unwrap().product;
         assert!(is_cable(&named));
         assert!(!is_cable("HYPEWave Cable"));
-        assert!(!is_cable("Microphone (HYPEWave Cable 1)"));
+        assert!(!is_cable("Line (HYPEWave Cable 1)"));
         assert!(!is_cable("Elgato Wave:3"));
     }
 }

@@ -732,7 +732,7 @@ mod tests {
             ));
             inv.inputs.push(cable(
                 &format!("in{k}"),
-                &format!("Microphone (HYPEWave Cable {k})"),
+                &format!("Line (HYPEWave Cable {k})"),
             ));
         }
         inv
@@ -756,6 +756,7 @@ mod tests {
     fn saved_routes_follow_a_cable_whose_endpoint_changed() {
         let mut p = Profile::new(Layout::Default);
         let old_out = cable("old-out", "Speakers (HYPEWave Cable 2)");
+        // Earlier versions made the recording end a microphone.
         let old_in = cable("old-in", "Microphone (HYPEWave Cable 1)");
         let gone = cable("gone", "Speakers (HYPEWave Cable 4)");
         p.mixes[1].devices.push(old_out.clone());

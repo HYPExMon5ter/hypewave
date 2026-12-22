@@ -15,7 +15,7 @@ fn assignments() -> Vec<Assignment> {
             mix: format!("Mix {i}"),
             device: device(
                 &format!("wasapi:in-{i}"),
-                &format!("Microphone (HYPEWave Cable {i})"),
+                &format!("Line (HYPEWave Cable {i})"),
             ),
             tracks: i,
             managed: 3,
@@ -63,8 +63,8 @@ impl Fixture {
             "GetInputAudioTracks" => json!({"inputAudioTracks":self.tracks[i]}),
             "GetInputSettings" => json!({"inputSettings":{"device_id":format!("in-{}",i+1)}}),
             "GetInputPropertiesListPropertyItems" => json!({"propertyItems":[
-                {"itemName":"Microphone (HYPEWave Cable 1)","itemValue":"in-1","itemEnabled":true},
-                {"itemName":"Microphone (HYPEWave Cable 2)","itemValue":"in-2","itemEnabled":true}
+                {"itemName":"Line (HYPEWave Cable 1)","itemValue":"in-1","itemEnabled":true},
+                {"itemName":"Line (HYPEWave Cable 2)","itemValue":"in-2","itemEnabled":true}
             ]}),
             "GetRecordStatus" | "GetStreamStatus" | "GetReplayBufferStatus" => {
                 if self.active == "unknown" {
