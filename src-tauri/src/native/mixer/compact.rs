@@ -124,24 +124,19 @@ impl Mixer {
 
     fn compact_strip(&self, route: Route, level: Level, cx: &Cx) -> Div {
         let p = self.s.p();
-        let (out, index, peak) = match route {
-            Route::Channel(i) | Route::Send(i, _) => {
-                (false, i, self.s.status.peaks.channels.get(i))
-            }
-            Route::Master(j) => (true, j, self.s.status.peaks.mixes.get(j)),
+        let (out, index) = match route {
+            Route::Channel(i) | Route::Send(i, _) => (false, i),
+            Route::Master(j) => (true, j),
         };
         let bus = p.bus(out, index);
-        let peak = peak.copied().unwrap_or_default().map(|v| {
-            if level.mute || bus.level.mute {
-                0.
-            } else if matches!(route, Route::Send(..)) {
-                v * level.gain
-            } else {
-                v
-            }
-        });
         let vertical = self.compact_horizontal;
         let muted = level.mute || bus.level.mute;
+        let meter = match route {
+            _ if muted => Meter::SILENT,
+            Route::Channel(i) => Meter::channel(i),
+            Route::Master(j) => Meter::mix(j),
+            Route::Send(i, _) => Meter::send(i, level),
+        };
         let mut card = if vertical {
             col().items_center().w(px(130.)).min_h(px(240.))
         } else {
@@ -190,7 +185,7 @@ impl Mixer {
                     cx,
                     Slider::Level(route),
                     level.gain / 1.5,
-                    Some(peak),
+                    Some(meter),
                     muted,
                     true,
                 ))
@@ -198,7 +193,7 @@ impl Mixer {
                 .child(self.mute_button(cx, route, level));
         } else {
             card = card
-                .child(self.fader(cx, route, level, peak).flex_1())
+                .child(self.fader(cx, route, level, meter).flex_1())
                 .child(value.w(px(73.)));
         }
         quick::context(card, route, cx)

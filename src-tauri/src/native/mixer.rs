@@ -7,8 +7,14 @@ pub(super) use flow::Trace;
 pub(super) use switching::Retries;
 
 impl Render for Mixer {
-    fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, _: &mut Cx) -> impl IntoElement {
+        self.layers(w)
+    }
+}
+impl Mixer {
+    pub(super) fn content(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
         GRAPHITE.set(self.s.w.graphite);
+        self.lay_out_meters();
         if std::mem::take(&mut self.minimize_once) {
             w.minimize_window()
         }
@@ -641,7 +647,6 @@ impl Mixer {
             let network = sender.filter(|r| r.index == j);
             let n = p.outputs(j).count() + usize::from(network.is_some());
             let listening = p.monitor.is_some() && p.listen == j;
-            let peak = s.status.peaks.mixes.get(j).copied().unwrap_or_default();
             let muted = m.level.mute
                 || (n > 0
                     && network.is_none_or(|r| r.muted)
@@ -713,20 +718,11 @@ impl Mixer {
                 )
             }
             tile = tile.child(
-                div()
-                    .absolute()
+                self.meter(Shape::Line, Some(Meter::mix(j)), |_| ())
                     .bottom_0()
                     .left_0()
                     .right_0()
-                    .h(px(4.))
-                    .bg(rgb(VOID))
-                    .child(
-                        div()
-                            .h_full()
-                            .w(gpui::relative(meter(peak[0].max(peak[1]))))
-                            .rounded_full()
-                            .bg(rgb(MINT)),
-                    ),
+                    .h(px(4.)),
             );
             let mix = tap(cx, format!("Edit mix {j}"), tile, move |v, _, _| {
                 v.open(Panel::Mix(j))
@@ -771,7 +767,6 @@ impl Mixer {
                 + s.detected.get(i).map_or(0, Vec::len)
                 + usize::from(network.is_some());
             let kind = c.bus.kind.as_str();
-            let peak = s.status.peaks.channels.get(i).copied().unwrap_or_default();
             let muted = c.bus.level.mute;
             let active = c.plugin.is_some()
                 || c.inserts.iter().any(Fx::active)
@@ -863,7 +858,7 @@ impl Mixer {
                     cx,
                 ))
                 .child(
-                    self.fader(cx, Route::Channel(i), c.bus.level, peak)
+                    self.fader(cx, Route::Channel(i), c.bus.level, Meter::channel(i))
                         .w(px(if source < 250. { 74. } else { 94. })),
                 )
                 .child(
@@ -901,7 +896,6 @@ impl Mixer {
                         .justify_center()
                 };
                 if let Some(l) = send {
-                    let adjusted = peak.map(|v| if l.mute { 0. } else { v * l.gain });
                     let active = base()
                         .group("send")
                         .pl(px(if slim { 3. } else { 11. }))
@@ -910,7 +904,10 @@ impl Mixer {
                         .border_color(rgb(if l.mute { 0x784053 } else { CARD }))
                         .bg(rgb(if l.mute { CUT } else { CARD }))
                         .gap(px(if slim { 1. } else { 6. }))
-                        .child(self.fader(cx, Route::Send(i, j), *l, adjusted).flex_1())
+                        .child(
+                            self.fader(cx, Route::Send(i, j), *l, Meter::send(i, *l))
+                                .flex_1(),
+                        )
                         .child(
                             tap(
                                 cx,

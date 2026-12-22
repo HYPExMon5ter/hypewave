@@ -24,13 +24,23 @@ fn meter_steps(status: &Status, steps: &mut Vec<u8>) {
     steps.extend(
         peaks
             .flatten()
-            .map(|&amp| (super::widgets::meter(amp) * 200.).round() as u8),
+            .map(|&amp| (super::meters::meter(amp) * 200.).round() as u8),
     );
     // Keep the channel and mix counts apart.
     steps.push(status.peaks.channels.len() as u8);
 }
 
-/// Whether two statuses agree on everything except their meter peaks.
+/// What moved or changed since the last look at the engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Change {
+    /// A meter, by at least one display step.
+    pub levels: bool,
+    /// The position in a sound that is playing.
+    pub progress: bool,
+    pub details: bool,
+}
+
+/// Whether two statuses agree on everything that doesn't move by itself.
 fn same_details(a: &Status, b: &Status) -> bool {
     let Status {
         running,
@@ -40,7 +50,7 @@ fn same_details(a: &Status, b: &Status) -> bool {
         underruns,
         glitches,
         clips,
-        clip_progress,
+        clip_progress: _,
         plugin_faults,
         plugin_activity,
         app_faults,
@@ -52,7 +62,6 @@ fn same_details(a: &Status, b: &Status) -> bool {
         && *underruns == b.underruns
         && *glitches == b.glitches
         && *clips == b.clips
-        && *clip_progress == b.clip_progress
         && *plugin_faults == b.plugin_faults
         && *plugin_activity == b.plugin_activity
         && *app_faults == b.app_faults
@@ -108,7 +117,7 @@ pub struct Studio {
     /// IDs of devices in use that the device list lacked when audio last
     /// opened, so the mixer is not playing to or reading from them.
     pub unopened: Vec<String>,
-    /// Meter levels at display resolution, as of the last reported change.
+    /// Meter levels at display resolution.
     meters: Vec<u8>,
     audio: Arc<Audio>,
 }
@@ -197,27 +206,27 @@ impl Studio {
             .chain([board(), tone()])
             .collect()
     }
-    /// Read the engine status. Returns whether anything a frame would show
-    /// changed: any status detail, or a meter by at least one display step.
-    /// Fluctuations below a step, and signals under the meter floor, do not
-    /// redraw the window.
-    pub fn poll(&mut self) -> bool {
+    /// Read the engine status. Fluctuations below a display step, and signals
+    /// under the meter floor, are no change.
+    pub fn poll(&mut self) -> Change {
         if self.simulated {
-            return false;
+            return Change::default();
         }
         let Ok(lock) = self.audio.session.try_lock() else {
-            return false;
+            return Change::default();
         };
         let now = lock.as_ref().map(Session::status).unwrap_or_default();
         drop(lock);
         let mut meters = Vec::with_capacity(self.meters.len());
         meter_steps(&now, &mut meters);
-        let changed = meters != self.meters || !same_details(&now, &self.status);
+        let change = Change {
+            levels: meters != self.meters,
+            progress: now.clip_progress != self.status.clip_progress,
+            details: !same_details(&now, &self.status),
+        };
         self.status = now;
-        if changed {
-            self.meters = meters;
-        }
-        changed
+        self.meters = meters;
+        change
     }
     pub fn shutdown(&self) {
         if let Ok(mut session) = self.audio.session.lock() {

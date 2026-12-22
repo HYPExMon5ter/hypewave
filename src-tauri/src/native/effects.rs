@@ -191,14 +191,6 @@ impl Mixer {
 
     pub fn effect_rack(&self, i: usize, cx: &Cx) -> Div {
         let ch = &self.s.p().channels[i];
-        let peak = self
-            .s
-            .status
-            .peaks
-            .channels
-            .get(i)
-            .copied()
-            .unwrap_or_default();
         let source = ch
             .bus
             .devices
@@ -220,7 +212,12 @@ impl Mixer {
                             .flex_1()
                             .gap(px(8.))
                             .child(bold(source))
-                            .child(self.volume_line(Route::Channel(i), ch.bus.level, peak, cx)),
+                            .child(self.volume_line(
+                                Route::Channel(i),
+                                ch.bus.level,
+                                Meter::channel(i),
+                                cx,
+                            )),
                     )
                     .child(tool(cx, "Channel settings", "settings", move |v, _, _| {
                         v.open(Panel::Channel(i, false))

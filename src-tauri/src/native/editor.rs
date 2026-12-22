@@ -395,10 +395,10 @@ impl Mixer {
                     })),
             )
     }
-    pub fn volume_line(&self, r: Route, l: hypewave::dsp::Level, peak: [f32; 2], cx: &Cx) -> Div {
+    pub fn volume_line(&self, r: Route, l: hypewave::dsp::Level, meter: Meter, cx: &Cx) -> Div {
         row()
             .gap(px(12.))
-            .child(self.fader(cx, r, l, peak).flex_1())
+            .child(self.fader(cx, r, l, meter).flex_1())
             .child(small(db(l.gain)).w(px(64.)))
     }
     fn channel_editor(&self, i: usize, fx: bool, cx: &Cx) -> Div {
@@ -428,20 +428,7 @@ impl Mixer {
         }
         form = form
             .child(self.identity(false, i, cx))
-            .child(
-                self.volume_line(
-                    Route::Channel(i),
-                    c.bus.level,
-                    self.s
-                        .status
-                        .peaks
-                        .channels
-                        .get(i)
-                        .copied()
-                        .unwrap_or_default(),
-                    cx,
-                ),
-            )
+            .child(self.volume_line(Route::Channel(i), c.bus.level, Meter::channel(i), cx))
             .child(row().child(section("Sources")).child(space()).child(action(
                 cx,
                 "Add source",
@@ -539,7 +526,10 @@ impl Mixer {
                 move |v, _, _| v.toggle_route(i, j),
             ));
             if let Some(l) = send {
-                entry = entry.child(self.volume_line(Route::Send(i, j), l, [0.; 2], cx).flex_1())
+                entry = entry.child(
+                    self.volume_line(Route::Send(i, j), l, Meter::SILENT, cx)
+                        .flex_1(),
+                )
             } else {
                 entry = entry.child(small("Off"))
             }
@@ -631,18 +621,7 @@ impl Mixer {
             .gap(px(10.))
             .child(self.identity(true, j, cx))
             .child(
-                self.volume_line(
-                    Route::Master(j),
-                    m.level,
-                    self.s
-                        .status
-                        .peaks
-                        .mixes
-                        .get(j)
-                        .copied()
-                        .unwrap_or_default(),
-                    cx,
-                ),
+                self.volume_line(Route::Master(j), m.level, Meter::mix(j), cx),
             )
             .child(option(
                 cx,

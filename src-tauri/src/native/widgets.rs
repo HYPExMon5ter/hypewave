@@ -305,9 +305,6 @@ pub fn card() -> Div {
         .p(px(13.))
         .bg(rgb(CARD))
 }
-pub fn meter(amp: f32) -> f32 {
-    ((60. + 20. * amp.max(0.00001).log10()) / 60.).clamp(0., 1.)
-}
 impl Mixer {
     fn parameter_steps(&self, id: u32) -> u64 {
         self.params
@@ -417,87 +414,54 @@ impl Mixer {
         cx: &Cx,
         target: Slider,
         pos: f32,
-        peaks: Option<[f32; 2]>,
+        meter: Option<Meter>,
         muted: bool,
     ) -> Stateful<Div> {
-        self.slider_axis(cx, target, pos, peaks, muted, false)
+        self.slider_axis(cx, target, pos, meter, muted, false)
     }
     pub(super) fn slider_axis(
         &self,
         cx: &Cx,
         target: Slider,
         pos: f32,
-        peaks: Option<[f32; 2]>,
+        meter: Option<Meter>,
         muted: bool,
         vertical: bool,
     ) -> Stateful<Div> {
         let measured = Rc::new(Cell::new((0., 1.)));
         #[cfg(feature = "visual-test")]
         visual::control(&format!("Fader {target:?}"));
-        let track = measured.clone();
-        let meter_color = if muted { 0x875264 } else { MINT };
-        let thumb = if muted { 0x927591 } else { PURPLE };
         let auto_hide = matches!(target, Slider::Level(Route::Send(..)))
             && self.s.p().hide_sliders
             && self.panel.is_none()
             && self.menu.is_none()
             && !self.s.p().compact
             && !self.drag.as_ref().is_some_and(|d| d.target == target);
-        let rail = div()
-            .relative()
-            .when(vertical, |d| d.h_full().w(px(14.)))
-            .when(!vertical, |d| d.w_full().h(px(14.)))
-            .bg(rgb(if muted { 0x654258 } else { 0x4b445c }))
-            .rounded_full()
-            .overflow_hidden()
-            .when_some(peaks, |d, peak| {
-                d.children((0..2).map(|i| {
-                    div()
-                        .absolute()
-                        .when(vertical, |d| {
-                            d.bottom_0()
-                                .left(px(2. + i as f32 * 6.))
-                                .w(px(4.))
-                                .h(gpui::relative(meter(peak[i])))
-                        })
-                        .when(!vertical, |d| {
-                            d.left_0()
-                                .top(px(2. + i as f32 * 6.))
-                                .h(px(4.))
-                                .w(gpui::relative(meter(peak[i])))
-                        })
-                        .bg(rgb(meter_color))
-                        .rounded_full()
-                }))
+        let track = measured.clone();
+        let fader = Shape::Fader {
+            vertical,
+            position: pos,
+            muted,
+        };
+        let mut rail = self
+            .meter(fader, meter, move |b| {
+                track.set(if vertical {
+                    (f32::from(b.origin.y), f32::from(b.size.height))
+                } else {
+                    (f32::from(b.origin.x), f32::from(b.size.width))
+                })
             })
-            .when(peaks.is_none(), |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .h_full()
-                        .w(gpui::relative(pos))
-                        .rounded_full()
-                        .bg(rgb(0x805cba)),
-                )
-            })
-            .child(
-                div()
-                    .absolute()
-                    .when(vertical, |d| {
-                        d.bottom(gpui::relative(2. / 3.))
-                            .left(px(2.))
-                            .right(px(2.))
-                            .h(px(1.))
-                    })
-                    .when(!vertical, |d| {
-                        d.left(gpui::relative(if peaks.is_some() { 2. / 3. } else { 0.5 }))
-                            .top(px(2.))
-                            .bottom(px(2.))
-                            .w(px(1.))
-                    })
-                    .bg(rgba(0xffffff55)),
-            );
+            .size_full()
+            .into_any_element();
+        if auto_hide {
+            rail = div()
+                .absolute()
+                .size_full()
+                .invisible()
+                .group_hover("rail", |d| d.visible())
+                .child(rail)
+                .into_any_element();
+        }
         let id = format!("Slide {target:?}");
         let value_label = if matches!(target, Slider::Level(_)) {
             db(pos * 1.5)
@@ -519,9 +483,7 @@ impl Mixer {
             .focusable()
             .tab_stop(true)
             .focus_visible(|d| d.rounded(px(8.)).bg(rgb(HEAD)))
-            .child(rail.when(auto_hide, |d| {
-                d.invisible().group_hover("rail", |d| d.visible())
-            }))
+            .child(rail)
             .when(auto_hide, |d| {
                 d.child(
                     row()
@@ -538,42 +500,6 @@ impl Mixer {
                         ),
                 )
             })
-            .child(
-                div()
-                    .absolute()
-                    .when(auto_hide, |d| {
-                        d.invisible().group_hover("rail", |d| d.visible())
-                    })
-                    .when(vertical, |d| {
-                        d.left(px(5.))
-                            .bottom(gpui::relative(pos.clamp(0., 1.)))
-                            .mb(-px(5.))
-                            .w(px(26.))
-                            .h(px(10.))
-                    })
-                    .when(!vertical, |d| {
-                        d.left(gpui::relative(pos.clamp(0., 1.)))
-                            .ml(-px(6.5))
-                            .top(px(9.5))
-                            .size(px(13.))
-                    })
-                    .rounded_full()
-                    .bg(rgb(thumb)),
-            )
-            .child(
-                gpui::canvas(
-                    move |b, _, _| {
-                        track.set(if vertical {
-                            (f32::from(b.origin.y), f32::from(b.size.height))
-                        } else {
-                            (f32::from(b.origin.x), f32::from(b.size.width))
-                        })
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
             .when(!vertical && matches!(target, Slider::Level(_)), |d| {
                 d.child(
                     div()
@@ -735,10 +661,10 @@ impl Mixer {
         )
         .aria_label(format!("{caption} {}", self.route_name(r)))
     }
-    pub fn fader(&self, cx: &Cx, r: Route, l: hypewave::dsp::Level, peaks: [f32; 2]) -> Div {
+    pub fn fader(&self, cx: &Cx, r: Route, l: hypewave::dsp::Level, meter: Meter) -> Div {
         row()
             .gap(px(7.))
             .child(self.mute_button(cx, r, l))
-            .child(self.slider(cx, Slider::Level(r), l.gain / 1.5, Some(peaks), l.mute))
+            .child(self.slider(cx, Slider::Level(r), l.gain / 1.5, Some(meter), l.mute))
     }
 }

@@ -333,7 +333,13 @@ impl Mixer {
                     .h(px(38.))
                     .px(px(10.))
                     .gap(px(14.))
-                    .child(self.slider(cx, Slider::Level(r), l.gain / 1.5, Some([0.; 2]), l.mute))
+                    .child(self.slider(
+                        cx,
+                        Slider::Level(r),
+                        l.gain / 1.5,
+                        Some(Meter::SILENT),
+                        l.mute,
+                    ))
                     .child(small(db(l.gain)).w(px(64.))),
             );
         }

@@ -14,6 +14,7 @@ mod guides;
 mod hardware;
 mod icons;
 mod jobs;
+mod meters;
 mod mixer;
 mod obs;
 mod panels;
@@ -36,6 +37,7 @@ use gpui::{
 };
 use hypewave::{plugins, Device};
 use jobs::background;
+use meters::{meter, Meter, Shape};
 use profile::*;
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -193,6 +195,9 @@ struct Wizard {
 }
 struct Mixer {
     s: Studio,
+    body: Entity<meters::Body>,
+    layer: Entity<meters::Layer>,
+    meters: std::rc::Rc<meters::Meters>,
     page: Page,
     panel: Option<Panel>,
     menu: Option<Menu>,
@@ -263,8 +268,12 @@ impl Mixer {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let (tx, rx) = async_channel::bounded(8);
+        let mixer = cx.entity();
         let mut view = Self {
             s: Studio::default(),
+            body: cx.new(|cx| meters::Body::new(&mixer, cx)),
+            layer: cx.new(|_| meters::Layer::new(&mixer)),
+            meters: Default::default(),
             page: Page::Mixer,
             panel: None,
             menu: None,
@@ -495,11 +504,9 @@ impl Mixer {
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         self.check_usage(cx);
         self.update_tick(cx);
-        let changed = self.s.poll();
+        let change = self.s.poll();
         self.log.poll(&self.s.status);
-        if changed {
-            cx.notify()
-        }
+        let moving = self.show_change(change, cx);
         if self
             .dirty
             .is_some_and(|time| time.elapsed() >= Duration::from_millis(220))
@@ -583,7 +590,7 @@ impl Mixer {
         if peers_changed {
             cx.notify()
         }
-        changed || peers_changed || self.drag.is_some()
+        moving || peers_changed || self.drag.is_some()
     }
     /// A plugin returns its settings when its window closes. Ask once before
     /// discarding them. A second request always closes, even if a plugin hangs.

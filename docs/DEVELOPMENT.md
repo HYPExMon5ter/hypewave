@@ -62,7 +62,7 @@ The [microphone panel](../src-tauri/src/native/hardware.rs) uses background jobs
 
 ### Native interface checks
 
-The GPUI executable owns the title bar, sidebar, routing matrix and all dialogs. UI work stays on the foreground executor. Device enumeration, session edits, archive I/O, plugin inspection and driver setup run in the background. Meter updates are limited to roughly 30 frames per second while active and slow down when the window is inactive.
+The GPUI executable owns the title bar, sidebar, routing matrix and all dialogs. UI work stays on the foreground executor. Device enumeration, session edits, archive I/O, plugin inspection and driver setup run in the background. Meter updates are limited to roughly 30 frames per second while active and slow down when the window is inactive. They repaint only a [layer of meters](../src-tauri/src/native/meters.rs) over the window as it was last drawn.
 
 ```sh
 cargo run --locked --manifest-path src-tauri/Cargo.toml --features visual-test --bin hypewave -- --visual-test artifacts/native-check
